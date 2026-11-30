@@ -153,6 +153,40 @@ import {
   type RiskGuardTimeframe,
   type SettledCashSnapshot,
 } from './src/server/riskGuard.ts';
+import {
+  EventEdgeLiveModeDisabledError,
+  createEventEdgeConfig,
+  getDefaultEventEdgeLedgerDbPath,
+} from './eventedge/config/index.ts';
+import { exportEventEdgeLedgerFromPath } from './eventedge/db/export.ts';
+import {
+  importEventEdgeLedgerToPath,
+  LedgerImportConflictError,
+  LedgerImportValidationError,
+} from './eventedge/db/import.ts';
+import { initializeEventEdgeLedger } from './eventedge/db/migrations.ts';
+import { restoreEventEdgeLedgerOnStartup } from './eventedge/db/startupRestore.ts';
+import { buildEventEdgeStatusFromPath } from './eventedge/db/status.ts';
+import {
+  assertLedgerNotWiped,
+  LedgerWipeDetectedError,
+} from './eventedge/db/wipeGuard.ts';
+import {
+  ExperimentAlreadyExistsError,
+  ExperimentNotFoundError,
+  InvalidExperimentInputError,
+  registerExperiment,
+} from './eventedge/experiments/registry.ts';
+import {
+  FrozenConfigMismatchError,
+  PaperRunnerModeError,
+  runPaperCycle,
+} from './eventedge/runner/paperRunner.ts';
+import {
+  createSecondExperimentConfig,
+  SECOND_EXPERIMENT_ID,
+} from './eventedge/runner/registerSecondExperiment.ts';
+import { THIRD_EXPERIMENT_ID } from './eventedge/runner/registerThirdExperiment.ts';
 
 dotenv.config();
 
@@ -162,7 +196,14 @@ const __dirname = path.dirname(__filename);
 const app = express();
 app.set('trust proxy', 1);
 app.use(securityHeadersMiddleware);
-app.use(express.json({ limit: process.env.API_REQUEST_SIZE_LIMIT || '256kb' }));
+const defaultApiJsonParser = express.json({ limit: process.env.API_REQUEST_SIZE_LIMIT || '256kb' });
+app.use((req, res, next) => {
+  if (req.path === '/api/eventedge/ledger/import') {
+    next();
+    return;
+  }
+  defaultApiJsonParser(req, res, next);
+});
 app.use(express.urlencoded({ extended: false, limit: process.env.API_REQUEST_SIZE_LIMIT || '256kb' }));
 app.use('/api', apiGeneralRateLimiter, apiMutationRateLimiter, firebaseIdTokenAuthMiddleware);
 
@@ -181,6 +222,277 @@ app.get('/api/security/routes', async (_req, res) => {
     routes: API_ROUTE_ACCESS_MANIFEST,
   });
 });
+
+// Read-only EventEdge ledger export (protected by /api Firebase ID token auth middleware)
+app.get('/api/eventedge/ledger/export', (_req, res) => {
+  try {
+    const payload = exportEventEdgeLedgerFromPath();
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json(payload);
+  } catch {
+    res.status(500).json({
+      error: 'Failed to export EventEdge ledger snapshot.',
+      code: 'EVENTEDGE_LEDGER_EXPORT_FAILED',
+    });
+  }
+});
+
+// Authenticated EventEdge ledger import (manual restore path; body parsed only after auth succeeds)
+app.post(
+  '/api/eventedge/ledger/import',
+  express.json({ limit: process.env.EVENTEDGE_IMPORT_SIZE_LIMIT || '50mb' }),
+  (req, res) => {
+    try {
+      const result = importEventEdgeLedgerToPath(req.body);
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json(result);
+    } catch (err: unknown) {
+      if (err instanceof LedgerImportValidationError) {
+        res.status(400).json({
+          error: err.message,
+          code: err.code,
+        });
+        return;
+      }
+      if (err instanceof LedgerImportConflictError) {
+        res.status(409).json({
+          error: err.message,
+          code: err.code,
+          existing_experiments_count: err.existingExperimentsCount,
+        });
+        return;
+      }
+      res.status(500).json({
+        error: 'Failed to import EventEdge ledger snapshot.',
+        code: 'EVENTEDGE_LEDGER_IMPORT_FAILED',
+      });
+    }
+  }
+);
+
+// Read-only EventEdge status endpoint (live ledger readout; remains operational during LEDGER_WIPE_DETECTED)
+app.get('/api/eventedge/status', (_req, res) => {
+  try {
+    const payload = buildEventEdgeStatusFromPath();
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json(payload);
+  } catch {
+    res.status(500).json({
+      error: 'Failed to read EventEdge status.',
+      code: 'EVENTEDGE_STATUS_FAILED',
+    });
+  }
+});
+
+// EventEdge cycle-run handler (weekly, event, manual, or generic run)
+// Refuses with HTTP 503 LEDGER_WIPE_DETECTED when the startup wipe guard is active,
+// and surfaces ExperimentNotFoundError (HTTP 404) without ever auto-creating experiments.
+const handleEventEdgeCycleRun = async (
+  req: express.Request,
+  res: express.Response,
+  defaultCycleType: 'manual' | 'weekly' | 'event'
+) => {
+  const body =
+    req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+      ? (req.body as Record<string, unknown>)
+      : {};
+  const rawCycleType =
+    typeof body.cycle_type === 'string'
+      ? body.cycle_type.trim().toLowerCase()
+      : typeof body.cycleType === 'string'
+        ? body.cycleType.trim().toLowerCase()
+        : defaultCycleType;
+  const cycleType =
+    rawCycleType === 'weekly' || rawCycleType === 'event' || rawCycleType === 'manual'
+      ? rawCycleType
+      : defaultCycleType;
+
+  try {
+    assertLedgerNotWiped(`cycle:${cycleType}`);
+
+    const rawExperimentId = body.experiment_id ?? body.experimentId;
+    const experimentId = typeof rawExperimentId === 'string' ? rawExperimentId.trim() : '';
+    if (!experimentId) {
+      res.status(400).json({
+        error: 'INVALID_CYCLE_REQUEST',
+        code: 'EVENTEDGE_EXPERIMENT_ID_REQUIRED',
+        message: 'Field "experiment_id" must be a non-empty string.',
+      });
+      return;
+    }
+
+    const rawMode = typeof body.mode === 'string' && body.mode.trim().length > 0 ? body.mode.trim() : 'OBSERVE';
+    const rawAsOf = body.as_of ?? body.asOf;
+    const asOf =
+      typeof rawAsOf === 'string' && rawAsOf.trim().length > 0
+        ? rawAsOf.trim()
+        : new Date().toISOString();
+    const rawSettledCash = body.settled_cash ?? body.settledCash;
+    const settledCash =
+      typeof rawSettledCash === 'number' && Number.isFinite(rawSettledCash)
+        ? rawSettledCash
+        : undefined;
+
+    const resolvedLedgerPath = path.resolve(
+      process.env.EVENTEDGE_LEDGER_DB ?? getDefaultEventEdgeLedgerDbPath()
+    );
+    const { db } = initializeEventEdgeLedger(resolvedLedgerPath);
+    try {
+      const normalizedMode = rawMode.toUpperCase();
+      const cycleConfig =
+        normalizedMode === 'OBSERVE' || normalizedMode === 'PAPER'
+          ? experimentId === SECOND_EXPERIMENT_ID || experimentId === THIRD_EXPERIMENT_ID
+            ? createSecondExperimentConfig({ mode: normalizedMode })
+            : createEventEdgeConfig({ mode: normalizedMode })
+          : undefined;
+
+      const report = await runPaperCycle(db, {
+        experimentId,
+        mode: rawMode,
+        asOf,
+        settledCash,
+        config: cycleConfig,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json({
+        cycle_type: cycleType,
+        report,
+      });
+    } finally {
+      db.close();
+    }
+  } catch (err: unknown) {
+    if (err instanceof LedgerWipeDetectedError) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(503).json(err.toHttpBody());
+      return;
+    }
+    if (err instanceof ExperimentNotFoundError) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(404).json({
+        error: 'ExperimentNotFoundError',
+        code: err.code,
+        experiment_id: err.experimentId,
+        message: err.message,
+      });
+      return;
+    }
+    if (err instanceof EventEdgeLiveModeDisabledError || err instanceof PaperRunnerModeError) {
+      res.status(400).json({
+        error: err.name,
+        code: err.code,
+        message: err.message,
+      });
+      return;
+    }
+    if (err instanceof FrozenConfigMismatchError) {
+      res.status(409).json({
+        error: err.name,
+        code: err.code,
+        message: err.message,
+      });
+      return;
+    }
+    res.status(500).json({
+      error: 'EVENTEDGE_CYCLE_FAILED',
+      code: 'EVENTEDGE_CYCLE_FAILED',
+      message: 'Failed to execute EventEdge cycle.',
+    });
+  }
+};
+
+app.post('/api/eventedge/cycles/run', (req, res) => {
+  void handleEventEdgeCycleRun(req, res, 'manual');
+});
+app.post('/api/eventedge/cycles/weekly', (req, res) => {
+  void handleEventEdgeCycleRun(req, res, 'weekly');
+});
+app.post('/api/eventedge/cycles/event', (req, res) => {
+  void handleEventEdgeCycleRun(req, res, 'event');
+});
+app.post('/api/eventedge/cycles/manual', (req, res) => {
+  void handleEventEdgeCycleRun(req, res, 'manual');
+});
+
+// EventEdge experiment registration handler
+// Refuses with HTTP 503 LEDGER_WIPE_DETECTED while wipe guard is active so a fresh
+// registration can never paper over a wiped ledger.
+const handleEventEdgeExperimentRegister = (req: express.Request, res: express.Response) => {
+  try {
+    assertLedgerNotWiped('registerExperiment');
+
+    const body =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {};
+
+    const resolvedLedgerPath = path.resolve(
+      process.env.EVENTEDGE_LEDGER_DB ?? getDefaultEventEdgeLedgerDbPath()
+    );
+    const { db } = initializeEventEdgeLedger(resolvedLedgerPath);
+    try {
+      const experiment = registerExperiment(db, {
+        experimentId: String(body.experiment_id ?? body.experimentId ?? ''),
+        title: String(body.title ?? ''),
+        hypothesis: String(body.hypothesis ?? ''),
+        killCriteria: String(body.kill_criteria ?? body.killCriteria ?? ''),
+        sampleDefinition: String(body.sample_definition ?? body.sampleDefinition ?? ''),
+        modelVersion: String(body.model_version ?? body.modelVersion ?? ''),
+        configHash: String(body.config_hash ?? body.configHash ?? ''),
+        notes: typeof body.notes === 'string' ? body.notes : undefined,
+        supersedes: typeof body.supersedes === 'string' ? body.supersedes : null,
+        voidReason:
+          typeof (body.void_reason ?? body.voidReason) === 'string'
+            ? String(body.void_reason ?? body.voidReason)
+            : null,
+        registeredAt:
+          typeof (body.registered_at ?? body.registeredAt) === 'string'
+            ? String(body.registered_at ?? body.registeredAt)
+            : undefined,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(201).json({
+        registered: true,
+        experiment,
+      });
+    } finally {
+      db.close();
+    }
+  } catch (err: unknown) {
+    if (err instanceof LedgerWipeDetectedError) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(503).json(err.toHttpBody());
+      return;
+    }
+    if (err instanceof InvalidExperimentInputError) {
+      res.status(400).json({
+        error: err.name,
+        code: err.code,
+        message: err.message,
+      });
+      return;
+    }
+    if (err instanceof ExperimentAlreadyExistsError) {
+      res.status(409).json({
+        error: err.name,
+        code: err.code,
+        experiment_id: err.experimentId,
+        message: err.message,
+      });
+      return;
+    }
+    res.status(500).json({
+      error: 'EVENTEDGE_EXPERIMENT_REGISTER_FAILED',
+      code: 'EVENTEDGE_EXPERIMENT_REGISTER_FAILED',
+      message: 'Failed to register EventEdge experiment.',
+    });
+  }
+};
+
+app.post('/api/eventedge/experiments', handleEventEdgeExperimentRegister);
+app.post('/api/eventedge/experiments/register', handleEventEdgeExperimentRegister);
 
 // Gauss Error Function erf(x) for Black-Scholes N(d2) Binary Probability
 function mathErf(x: number): number {
@@ -24203,6 +24515,10 @@ app.post('/api/cron/24x7-autonomous-pulse', handle24x7CronAutonomousPulse);
 
 async function startServer() {
   const PORT = 3000;
+
+  // Restore EventEdge ledger from EVENTEDGE_DURABLE_EXPORT_URL (if configured and local ledger is empty)
+  // after running migrations and before the HTTP server accepts requests.
+  await restoreEventEdgeLedgerOnStartup();
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

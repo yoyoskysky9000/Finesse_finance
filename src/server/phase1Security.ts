@@ -561,6 +561,15 @@ export const API_ROUTE_ACCESS_MANIFEST: RouteAccessEntry[] = [
   { method: 'POST', path: '/api/orchestrator/run-cycle', access: 'AUTHED', description: 'Execute 3-Phase Autonomous Quantitative Execution & Risk Orchestrator cycle (4-call MCP budget)' },
   { method: 'POST', path: '/api/orchestrator/sql-query', access: 'AUTHED', description: 'Execute validated PostgreSQL 16 read_market_query against portfolio_positions & market_signals' },
   { method: 'POST', path: '/api/lead-lag/execute-zero-hold-scalp', access: 'AUTHED', description: 'Execute sub-250ms Zero-Hold Latency Lead-Lag scalp with 15-45s time-stop and 75% profit vaulting' },
+  { method: 'GET', path: '/api/eventedge/ledger/export', access: 'AUTHED', description: 'Read-only EventEdge ledger snapshot export with canonical SHA-256 checksum' },
+  { method: 'POST', path: '/api/eventedge/ledger/import', access: 'AUTHED', description: 'Authenticated EventEdge ledger snapshot import with checksum, schema version, and overwrite conflict guards' },
+  { method: 'GET', path: '/api/eventedge/status', access: 'AUTHED', description: 'Read-only EventEdge ledger and LEDGER_WIPE_DETECTED guard status' },
+  { method: 'POST', path: '/api/eventedge/cycles/run', access: 'AUTHED', description: 'Run an EventEdge cycle (refused with 503 LEDGER_WIPE_DETECTED when wipe guard is active)' },
+  { method: 'POST', path: '/api/eventedge/cycles/weekly', access: 'AUTHED', description: 'Run an EventEdge weekly cycle (refused with 503 LEDGER_WIPE_DETECTED when wipe guard is active)' },
+  { method: 'POST', path: '/api/eventedge/cycles/event', access: 'AUTHED', description: 'Run an EventEdge event cycle (refused with 503 LEDGER_WIPE_DETECTED when wipe guard is active)' },
+  { method: 'POST', path: '/api/eventedge/cycles/manual', access: 'AUTHED', description: 'Run an EventEdge manual cycle (refused with 503 LEDGER_WIPE_DETECTED when wipe guard is active)' },
+  { method: 'POST', path: '/api/eventedge/experiments', access: 'AUTHED', description: 'Register a new EventEdge experiment (refused with 503 LEDGER_WIPE_DETECTED when wipe guard is active)' },
+  { method: 'POST', path: '/api/eventedge/experiments/register', access: 'AUTHED', description: 'Register a new EventEdge experiment alias (refused with 503 LEDGER_WIPE_DETECTED when wipe guard is active)' },
 ];
 
 const PUBLIC_GET_PATHS = new Set<string>(

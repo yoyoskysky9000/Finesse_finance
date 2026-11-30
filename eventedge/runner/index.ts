@@ -41,3 +41,14 @@ export {
   type CreateSecondExperimentConfigOptions,
   type RegisterSecondExperimentOptions,
 } from './registerSecondExperiment';
+
+export {
+  THIRD_EXPERIMENT_ID,
+  THIRD_EXPERIMENT_RUN_MODE,
+  THIRD_EXPERIMENT,
+  createThirdExperimentConfig,
+  registerThirdExperiment,
+  type ThirdPreRegisteredExperimentSpec,
+  type CreateThirdExperimentConfigOptions,
+  type RegisterThirdExperimentOptions,
+} from './registerThirdExperiment';

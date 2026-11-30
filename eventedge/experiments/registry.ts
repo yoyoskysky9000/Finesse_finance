@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { assertLedgerNotWiped } from '../db/wipeGuard';
 
 export const EXPERIMENT_STATUSES = ['REGISTERED', 'RUNNING', 'COMPLETED', 'KILLED'] as const;
 export type ExperimentStatus = (typeof EXPERIMENT_STATUSES)[number];
@@ -196,6 +197,7 @@ export function registerExperiment(
   db: DatabaseSync,
   input: RegisterExperimentInput
 ): ExperimentRecord {
+  assertLedgerNotWiped('registerExperiment');
   const experimentId = requireNonEmptyText(input.experimentId, 'experimentId');
   const title = requireNonEmptyText(input.title, 'title');
   const hypothesis = requireNonEmptyText(input.hypothesis, 'hypothesis');

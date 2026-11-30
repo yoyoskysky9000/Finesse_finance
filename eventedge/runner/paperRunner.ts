@@ -9,6 +9,7 @@ import {
 } from '../config/index';
 import { buildDashboard, type EventEdgeDashboard } from '../dashboard/index';
 import { EVENTEDGE_LEDGER_TABLES } from '../db/schema';
+import { assertLedgerNotWiped } from '../db/wipeGuard';
 import {
   fetchPublicKalshiMarketByTicker,
   mergeEnrichedKalshiMarketIntoSnapshot,
@@ -671,6 +672,9 @@ export async function runPaperCycle(
   db: DatabaseSync,
   input: RunPaperCycleInput
 ): Promise<PaperCycleReport> {
+  // Refuse cycle execution immediately when a ledger wipe was detected on startup
+  assertLedgerNotWiped('runPaperCycle');
+
   // -------------------------------------------------------------------------
   // (a) Mode guard — invoke EE-00 assertNonLiveMode and strictly allow OBSERVE | PAPER
   // -------------------------------------------------------------------------

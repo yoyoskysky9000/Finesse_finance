@@ -43,6 +43,62 @@ export {
 } from './db/migrations';
 
 export {
+  canonicalJsonStringify,
+  computeEventEdgeLedgerExportChecksum,
+  exportEventEdgeLedger,
+  exportEventEdgeLedgerFromPath,
+  type EventEdgeLedgerExportRow,
+  type EventEdgeLedgerExportTables,
+  type EventEdgeLedgerExportCounts,
+  type EventEdgeLedgerExportPayload,
+  type ExportEventEdgeLedgerOptions,
+} from './db/export';
+
+export {
+  LedgerImportValidationError,
+  LedgerImportConflictError,
+  getCurrentEventEdgeSchemaVersion,
+  validateEventEdgeLedgerImportPayload,
+  importEventEdgeLedger,
+  importEventEdgeLedgerToPath,
+  type LedgerImportValidationErrorCode,
+  type ValidatedEventEdgeLedgerImportPayload,
+  type EventEdgeLedgerImportResult,
+} from './db/import';
+
+export {
+  restoreEventEdgeLedgerOnStartup,
+  type StartupRestoreLogger,
+  type RestoreEventEdgeLedgerOnStartupOptions,
+  type EventEdgeStartupRestoreResult,
+} from './db/startupRestore';
+
+export {
+  LEDGER_WIPE_STATE,
+  LEDGER_WIPE_RESTORE_ENDPOINT,
+  LedgerWipeDetectedError,
+  extractExperimentIdsFromExportPayload,
+  getLedgerWipeGuardState,
+  isLedgerWipeDetected,
+  tripLedgerWipeGuard,
+  clearLedgerWipeGuardIfPopulated,
+  assertLedgerNotWiped,
+  resetLedgerWipeGuardForTests,
+  type EventEdgeLedgerWipeGuardState,
+  type TripLedgerWipeGuardInput,
+  type LedgerWipeDetectedHttpBody,
+} from './db/wipeGuard';
+
+export {
+  buildEventEdgeStatus,
+  buildEventEdgeStatusFromPath,
+  type EventEdgeExperimentForecastStageCounts,
+  type EventEdgeStatusExperimentEntry,
+  type EventEdgeStatusCounts,
+  type EventEdgeStatusPayload,
+} from './db/status';
+
+export {
   KALSHI_PUBLIC_BASE_URLS,
   KALSHI_PUBLIC_ALLOWED_HOSTS,
   DISCOVERY_SOURCES,
@@ -121,6 +177,11 @@ export {
   SECOND_EXPERIMENT,
   createSecondExperimentConfig,
   registerSecondExperiment,
+  THIRD_EXPERIMENT_ID,
+  THIRD_EXPERIMENT_RUN_MODE,
+  THIRD_EXPERIMENT,
+  createThirdExperimentConfig,
+  registerThirdExperiment,
   type ObserveRunSummary,
   type RunObserveCycleOptions,
   type RunObserveCycleResult,
@@ -139,6 +200,9 @@ export {
   type SecondPreRegisteredExperimentSpec,
   type CreateSecondExperimentConfigOptions,
   type RegisterSecondExperimentOptions,
+  type ThirdPreRegisteredExperimentSpec,
+  type CreateThirdExperimentConfigOptions,
+  type RegisterThirdExperimentOptions,
 } from './runner/index';
 
 export {
