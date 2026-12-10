@@ -906,7 +906,6 @@ const V9_EE04_EXPERIMENT_STATEMENTS: readonly string[] = [
         'END_OF_CYCLE_AUDIT',
         'DEGENERACY_BREAKER_TRIP',
         'SETTLEMENT_CORRECTED_DOWNSTREAM',
-        'SETTLEMENT_STALE',
         'PARTIAL_WRITE_VOIDED'
       )
     ),
@@ -977,6 +976,63 @@ const V9_EE04_EXPERIMENT_STATEMENTS: readonly string[] = [
    END;`,
 ];
 
+const V10_EE04_SETTLEMENT_STALE_STATEMENTS: readonly string[] = [
+  // Rebuild ee04_cycle_events to widen event_type CHECK to include 'SETTLEMENT_STALE'
+  // while preserving all existing rows, indexes, and immutability triggers.
+  // Semantic no-op on databases where the legacy edited v9 already admitted 'SETTLEMENT_STALE'.
+  `CREATE TABLE ee04_cycle_events_v10_new (
+    event_row_id TEXT PRIMARY KEY,
+    experiment_id TEXT NOT NULL,
+    cycle_id TEXT NOT NULL,
+    event_type TEXT NOT NULL CHECK (
+      event_type IN (
+        'PRE_CYCLE_AUDIT',
+        'END_OF_CYCLE_AUDIT',
+        'DEGENERACY_BREAKER_TRIP',
+        'SETTLEMENT_CORRECTED_DOWNSTREAM',
+        'SETTLEMENT_STALE',
+        'PARTIAL_WRITE_VOIDED'
+      )
+    ),
+    event_id TEXT,
+    contract_id TEXT,
+    details_json TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  );`,
+  `INSERT INTO ee04_cycle_events_v10_new (
+    event_row_id,
+    experiment_id,
+    cycle_id,
+    event_type,
+    event_id,
+    contract_id,
+    details_json,
+    recorded_at,
+    created_at
+  )
+  SELECT
+    event_row_id,
+    experiment_id,
+    cycle_id,
+    event_type,
+    event_id,
+    contract_id,
+    details_json,
+    recorded_at,
+    created_at
+  FROM ee04_cycle_events;`,
+  `DROP TRIGGER IF EXISTS trg_ee04_cycle_events_no_update;`,
+  `DROP TRIGGER IF EXISTS trg_ee04_cycle_events_no_delete;`,
+  `DROP TABLE ee04_cycle_events;`,
+  `ALTER TABLE ee04_cycle_events_v10_new RENAME TO ee04_cycle_events;`,
+  `CREATE INDEX IF NOT EXISTS idx_ee04_cycle_events_exp_type
+    ON ee04_cycle_events (experiment_id, event_type, recorded_at);`,
+  `CREATE INDEX IF NOT EXISTS idx_ee04_cycle_events_cycle
+    ON ee04_cycle_events (cycle_id, event_type);`,
+  ...buildImmutabilityTriggers('ee04_cycle_events'),
+];
+
 export const EVENTEDGE_MIGRATIONS: readonly EventEdgeMigration[] = Object.freeze([
   Object.freeze({
     version: 1,
@@ -1022,5 +1078,10 @@ export const EVENTEDGE_MIGRATIONS: readonly EventEdgeMigration[] = Object.freeze
     version: 9,
     name: '009_ee04_historical_outcomes_supersession_and_settlement_constraints',
     statements: Object.freeze([...V9_EE04_EXPERIMENT_STATEMENTS]),
+  }),
+  Object.freeze({
+    version: 10,
+    name: '010_ee04_cycle_events_settlement_stale_event_type',
+    statements: Object.freeze([...V10_EE04_SETTLEMENT_STALE_STATEMENTS]),
   }),
 ]);

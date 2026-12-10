@@ -17,12 +17,33 @@ export interface MigrationRunResult {
   alreadyAppliedVersions: number[];
 }
 
-function computeMigrationChecksum(migration: EventEdgeMigration): string {
+export function computeMigrationChecksum(migration: EventEdgeMigration): string {
   return crypto
     .createHash('sha256')
     .update(`${migration.version}:${migration.name}:${migration.statements.join('\n')}`)
     .digest('hex');
 }
+
+/**
+ * Known accepted checksums for migration v9
+ * (`009_ee04_historical_outcomes_supersession_and_settlement_constraints`):
+ * - Original (`132f8fba...`, from commit aec48ef): ee04_cycle_events CHECK without `SETTLEMENT_STALE`.
+ * - Legacy edited variant (`0036dd38...`, briefly shipped in commit 0be0c0b): ee04_cycle_events CHECK
+ *   was edited in place to add `SETTLEMENT_STALE` before being restored and re-delivered as migration v10.
+ *
+ * For version 9 ONLY, either known checksum is accepted without rewriting the stored `schema_migrations`
+ * row; migration v10 then converges both paths to the identical final schema. All other versions keep
+ * strict checksum matching.
+ */
+export const MIGRATION_V9_ORIGINAL_CHECKSUM =
+  '132f8fbad3fe99cf4e6040bacada45cc98b291337cfcc858210e3aa30bbc4dd9' as const;
+export const MIGRATION_V9_LEGACY_EDITED_CHECKSUM =
+  '0036dd38d10f1fa976af37474cf652a5de13370f614588def263d622713a2058' as const;
+
+const ACCEPTED_LEGACY_V9_CHECKSUMS: ReadonlySet<string> = new Set([
+  MIGRATION_V9_ORIGINAL_CHECKSUM,
+  MIGRATION_V9_LEGACY_EDITED_CHECKSUM,
+]);
 
 /**
  * Opens an EventEdge SQLite ledger database matching the codebase's `node:sqlite`
@@ -93,7 +114,11 @@ export function applyEventEdgeMigrations(
     const checksum = computeMigrationChecksum(migration);
     const existing = existingByVersion.get(migration.version);
     if (existing) {
-      if (existing.checksum !== checksum) {
+      const isLegacyV9Match =
+        migration.version === 9 &&
+        ACCEPTED_LEGACY_V9_CHECKSUMS.has(existing.checksum) &&
+        ACCEPTED_LEGACY_V9_CHECKSUMS.has(checksum);
+      if (existing.checksum !== checksum && !isLegacyV9Match) {
         throw new Error(
           `EventEdge migration v${migration.version} (${migration.name}) checksum mismatch: expected ${existing.checksum}, got ${checksum}. Migrations are immutable.`
         );
