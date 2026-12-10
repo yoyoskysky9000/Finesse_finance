@@ -39,29 +39,57 @@ import {
  *     2. The upper bound of the clustered 95% CI for `(model Brier - market Brier)` is strictly `< 0`.
  * - `FAIL` otherwise.
  */
+function countEe04DegeneracyTripCycles(db: DatabaseSync, experimentId: string): number {
+  const tableExists = db
+    .prepare(
+      `SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'ee04_cycle_events' LIMIT 1`
+    )
+    .get() as { found: number } | undefined;
+  if (!tableExists) return 0;
+
+  const row = db
+    .prepare(
+      `SELECT COUNT(DISTINCT cycle_id) AS cnt
+       FROM ee04_cycle_events
+       WHERE experiment_id = ? AND event_type = 'DEGENERACY_BREAKER_TRIP'`
+    )
+    .get(experimentId) as { cnt: number } | undefined;
+  return Number(row?.cnt ?? 0);
+}
+
 export function evaluateExperiment(
   db: DatabaseSync,
   experimentId: string,
   options: EvaluateExperimentOptions = {}
 ): ExperimentEvaluationReport {
+  const trimmedExperimentId = experimentId.trim();
+  const isEe04 = trimmedExperimentId === 'EE-V1-BASERATE-04';
+
   const splitFractions = options.splitFractions ?? DEFAULT_CALIBRATION_SPLIT_FRACTIONS;
-  const bootstrapIterations = options.bootstrapIterations ?? DEFAULT_CLUSTER_BOOTSTRAP_ITERATIONS;
+  const bootstrapIterations =
+    options.bootstrapIterations ?? (isEe04 ? 10_000 : DEFAULT_CLUSTER_BOOTSTRAP_ITERATIONS);
+  const clusterBy = options.clusterBy ?? (isEe04 ? 'event_id' : 'event_family_id');
+  const requireTwoSidedMidpoint = options.requireTwoSidedMidpoint ?? isEe04;
   const logLossClipEpsilon = options.logLossClipEpsilon ?? LOG_LOSS_PROBABILITY_CLIP_EPSILON;
   const persistCalibrated = options.persistCalibratedForecasts ?? true;
   const calibratedAt = options.calibratedAt?.trim() || new Date().toISOString();
 
   // 1. Outcome join + denominator accounting
-  const joined = assembleExperimentEvaluationSet(db, experimentId);
+  const joined = assembleExperimentEvaluationSet(db, trimmedExperimentId, {
+    requireTwoSidedMidpoint,
+  });
 
   // 2. Pooled & per-family scoring on the identical settled sample
   const pooledScoring = scorePairedSamples(joined.scoredSamples, logLossClipEpsilon);
   const scoringByFamily = scorePairedSamplesByFamily(joined.scoredSamples, logLossClipEpsilon);
 
-  // 3. Clustered 95% bootstrap CI for (model Brier - market Brier), resampling event_family_id
+  // 3. Clustered 95% bootstrap CI for (model Brier - market Brier)
+  //    - EE-01/02/03: event_family_id, 2,000 resamples (unchanged)
+  //    - EE-04:       event_id, 10,000 resamples
   const clusterBootstrapBrierDiff = computeClusterBootstrapBrierDiffCI(
     joined.scoredSamples,
     joined.experiment.experimentId,
-    { iterations: bootstrapIterations, confidenceLevel: 0.95 }
+    { iterations: bootstrapIterations, confidenceLevel: 0.95, clusterBy }
   );
 
   // 4. Temporally isolated calibration (train -> validation selection -> frozen forward test)
@@ -132,9 +160,15 @@ export function evaluateExperiment(
   const observedSettledForecastedSample = joined.denominatorTotals.settledForecasted;
   const observedSettledScoredSample = joined.denominatorTotals.settledScored;
 
-  const modelForwardBrier = calibration.forwardTestCalibrated?.brierScore ?? null;
-  const modelForwardRawBrier = calibration.forwardTestRaw?.brierScore ?? null;
-  const marketForwardBrier = calibration.forwardTestMarketReference?.brierScore ?? null;
+  const modelForwardBrier = isEe04
+    ? pooledScoring.model.brierScore
+    : (calibration.forwardTestCalibrated?.brierScore ?? null);
+  const modelForwardRawBrier = isEe04
+    ? pooledScoring.model.brierScore
+    : (calibration.forwardTestRaw?.brierScore ?? null);
+  const marketForwardBrier = isEe04
+    ? pooledScoring.marketReference.brierScore
+    : (calibration.forwardTestMarketReference?.brierScore ?? null);
   const clusterBootstrapUpper95 = clusterBootstrapBrierDiff.upper;
 
   const forwardBrierStrictlyBelowMarket =
@@ -145,10 +179,20 @@ export function evaluateExperiment(
   const clusteredCiUpperBelowZero =
     clusterBootstrapUpper95 !== null && clusterBootstrapUpper95 < 0;
 
+  const degeneracyBreakerTripCycles = isEe04
+    ? countEe04DegeneracyTripCycles(db, joined.experiment.experimentId)
+    : undefined;
+  const degeneracyKillTriggered = isEe04 ? (degeneracyBreakerTripCycles ?? 0) >= 2 : undefined;
+
   const reasons: string[] = [];
   let verdict: GateVerdict;
 
-  if (
+  if (isEe04 && degeneracyKillTriggered) {
+    verdict = 'FAIL';
+    reasons.push(
+      `EE-04 kill condition triggered: anti-degeneracy quant circuit breaker tripped in ${degeneracyBreakerTripCycles} separate cycles (kill threshold: 2 cycles).`
+    );
+  } else if (
     observedSettledForecastedSample < requiredMinSettledSample ||
     observedSettledScoredSample < requiredMinSettledSample
   ) {
@@ -157,7 +201,7 @@ export function evaluateExperiment(
       `Settled scored sample (${observedSettledScoredSample}; settled forecasted=${observedSettledForecastedSample}) is below registered sample_definition minimum (${requiredMinSettledSample}).`
     );
   } else if (
-    calibration.status !== 'COMPLETED' ||
+    (!isEe04 && calibration.status !== 'COMPLETED') ||
     modelForwardBrier === null ||
     marketForwardBrier === null ||
     clusterBootstrapUpper95 === null
@@ -170,13 +214,17 @@ export function evaluateExperiment(
   } else if (forwardBrierStrictlyBelowMarket && clusteredCiUpperBelowZero) {
     verdict = 'PASS';
     reasons.push(
-      `Forward calibrated Brier (${modelForwardBrier.toFixed(6)}) is strictly below market reference Brier (${marketForwardBrier.toFixed(6)}) on the identical forward sample, and clustered 95% CI upper bound (${clusterBootstrapUpper95.toFixed(6)}) < 0.`
+      isEe04
+        ? `EE-04 ensemble Brier (${modelForwardBrier.toFixed(6)}) is strictly below Kalshi two-sided midpoint Brier (${marketForwardBrier.toFixed(6)}), and event-clustered 95% CI upper bound (${clusterBootstrapUpper95.toFixed(6)}, ${bootstrapIterations} resamples) < 0.`
+        : `Forward calibrated Brier (${modelForwardBrier.toFixed(6)}) is strictly below market reference Brier (${marketForwardBrier.toFixed(6)}) on the identical forward sample, and clustered 95% CI upper bound (${clusterBootstrapUpper95.toFixed(6)}) < 0.`
     );
   } else {
     verdict = 'FAIL';
     if (!forwardBrierStrictlyBelowMarket) {
       reasons.push(
-        `Forward calibrated Brier (${modelForwardBrier.toFixed(6)}) is NOT strictly below market reference Brier (${marketForwardBrier.toFixed(6)}).`
+        isEe04
+          ? `EE-04 ensemble Brier (${modelForwardBrier.toFixed(6)}) is NOT strictly below Kalshi two-sided midpoint Brier (${marketForwardBrier.toFixed(6)}).`
+          : `Forward calibrated Brier (${modelForwardBrier.toFixed(6)}) is NOT strictly below market reference Brier (${marketForwardBrier.toFixed(6)}).`
       );
     }
     if (!clusteredCiUpperBelowZero) {
@@ -184,6 +232,12 @@ export function evaluateExperiment(
         `Clustered 95% CI upper bound for (model Brier - market Brier) is ${clusterBootstrapUpper95.toFixed(6)} (must be < 0).`
       );
     }
+  }
+
+  if (isEe04 && joined.excludedMissingMarketReference.length > 0) {
+    reasons.push(
+      `Excluded missing two-sided market reference (reported separately, not counted as abstentions): ${joined.excludedMissingMarketReference.length} settled market(s).`
+    );
   }
 
   if (
@@ -213,6 +267,12 @@ export function evaluateExperiment(
     clusterBootstrapUpper95,
     forwardBrierStrictlyBelowMarket,
     clusteredCiUpperBelowZero,
+    ...(isEe04
+      ? {
+          degeneracyBreakerTripCycles,
+          degeneracyKillTriggered,
+        }
+      : {}),
   });
 
   return Object.freeze({

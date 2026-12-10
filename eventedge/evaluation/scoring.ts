@@ -308,6 +308,7 @@ export function computeClusterBootstrapBrierDiffCI(
 ): ClusterBootstrapResult {
   const iterations = options.iterations ?? DEFAULT_CLUSTER_BOOTSTRAP_ITERATIONS;
   const confidenceLevel = options.confidenceLevel ?? 0.95;
+  const clusterBy = options.clusterBy ?? 'event_family_id';
 
   if (!Number.isInteger(iterations) || iterations < 1) {
     throw new RangeError(`Bootstrap iterations must be a positive integer (received ${iterations}).`);
@@ -334,7 +335,7 @@ export function computeClusterBootstrapBrierDiffCI(
       iterations,
       clusterCount: 0,
       sampleCount: 0,
-      resampleUnit: 'event_family_id' as const,
+      resampleUnit: clusterBy,
       seedExperimentId: experimentId.trim(),
       seedHex: prng.seedHex,
       distinctReplicateSampleSizes: Object.freeze([]),
@@ -342,8 +343,8 @@ export function computeClusterBootstrapBrierDiffCI(
     });
   }
 
-  // Group into deterministic family clusters sorted by eventFamilyId
-  const familyMap = new Map<string, { sumDiff: number; count: number }>();
+  // Group into deterministic clusters sorted by cluster key (event_family_id or event_id)
+  const clusterMap = new Map<string, { sumDiff: number; count: number }>();
   let totalDiffSum = 0;
 
   for (const s of samples) {
@@ -352,17 +353,24 @@ export function computeClusterBootstrapBrierDiffCI(
     const diff = modelB - marketB;
     totalDiffSum += diff;
 
-    const cluster = familyMap.get(s.eventFamilyId);
+    const clusterKey =
+      clusterBy === 'event_id'
+        ? (typeof s.eventId === 'string' && s.eventId.trim().length > 0
+            ? s.eventId.trim()
+            : s.eventFamilyId)
+        : s.eventFamilyId;
+
+    const cluster = clusterMap.get(clusterKey);
     if (cluster) {
       cluster.sumDiff += diff;
       cluster.count += 1;
     } else {
-      familyMap.set(s.eventFamilyId, { sumDiff: diff, count: 1 });
+      clusterMap.set(clusterKey, { sumDiff: diff, count: 1 });
     }
   }
 
-  const sortedFamilyIds = [...familyMap.keys()].sort();
-  const clusters = sortedFamilyIds.map((id) => familyMap.get(id)!);
+  const sortedClusterIds = [...clusterMap.keys()].sort();
+  const clusters = sortedClusterIds.map((id) => clusterMap.get(id)!);
   const G = clusters.length;
   const pointEstimate = totalDiffSum / samples.length;
 
@@ -398,7 +406,7 @@ export function computeClusterBootstrapBrierDiffCI(
     iterations,
     clusterCount: G,
     sampleCount: samples.length,
-    resampleUnit: 'event_family_id' as const,
+    resampleUnit: clusterBy,
     seedExperimentId: experimentId.trim(),
     seedHex: prng.seedHex,
     distinctReplicateSampleSizes: Object.freeze([...replicateSizeSet].sort((a, b) => a - b)),

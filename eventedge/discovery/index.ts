@@ -25,6 +25,8 @@ export {
   fetchOpenKalshiEventsForSeries,
   fetchPublicOpenKalshiCatalog,
   fetchPublicKalshiMarketByTicker,
+  fetchSettledKalshiMarkets,
+  fetchPublicSettledKalshiMarkets,
   type DiscoverySource,
   type KalshiSettlementSource,
   type KalshiRawSeries,
@@ -32,6 +34,8 @@ export {
   type KalshiRawEvent,
   type KalshiPublicClientOptions,
   type KalshiPublicCatalogResult,
+  type KalshiSettledMarketsOptions,
+  type KalshiPublicSettledMarketsResult,
 } from './kalshiPublicClient';
 
 export const EVENT_DATE_SOURCES = [

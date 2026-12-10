@@ -45,3 +45,24 @@ export {
   type ReferenceLaplaceBaseRateOptions,
   type ReferenceFeatureTransformQuantOptions,
 } from './referenceEstimators';
+
+export {
+  EE04_FROZEN_SPEC,
+  buildEe04SnapshotContext,
+  evaluateEe04BaseRate,
+  computeEe04QuantFeatures,
+  evaluateEe04Quant,
+  evaluateEe04Ensemble,
+  evaluateEe04MarketStages,
+  detectQuantDegeneracyGroups,
+  buildSupersededAbstainedForecast,
+  type Ee04MarketSnapshotContext,
+  type Ee04BaseRateEvaluation,
+  type Ee04QuantFeatures,
+  type Ee04QuantEvaluation,
+  type Ee04EnsembleEvaluation,
+  type Ee04MarketStageBundle,
+  type QuantDegeneracyCandidate,
+  type QuantDegeneracyGroup,
+} from './ee04Estimators';
+

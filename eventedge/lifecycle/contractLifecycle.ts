@@ -288,10 +288,10 @@ export function registerDiscoveredContract(
 }
 
 /**
- * Validates and appends a contract lifecycle state transition to `contract_lifecycle_history`.
- * Rejects any illegal transition with `IllegalContractLifecycleTransitionError`.
+ * Internal helper that appends a validated contract lifecycle transition assuming the caller
+ * already holds a SQLite transaction (no nested `BEGIN IMMEDIATE`).
  */
-export function transitionContractLifecycle(
+export function transitionContractLifecycleInTx(
   db: DatabaseSync,
   input: TransitionContractLifecycleInput
 ): ContractLifecycleHistoryRecord {
@@ -315,51 +315,105 @@ export function transitionContractLifecycle(
     );
   }
 
+  const latest = getLatestLifecycleRow(db, marketId);
+  if (!latest) {
+    throw new ContractLifecycleNotFoundError(marketId);
+  }
+
+  const fromState = latest.to_state;
+  const allowedTargets = CONTRACT_LIFECYCLE_TRANSITIONS[fromState];
+  if (!allowedTargets.includes(toState)) {
+    throw new IllegalContractLifecycleTransitionError(marketId, fromState, toState);
+  }
+
+  // Returning to AUDIT_PENDING from APPROVED or ACTIVE is strictly reserved for RULES_REVISED
+  if ((fromState === 'APPROVED' || fromState === 'ACTIVE') && toState === 'AUDIT_PENDING') {
+    if (reason !== RULES_REVISED_REASON || !ruleVersionId) {
+      throw new IllegalContractLifecycleTransitionError(
+        marketId,
+        fromState,
+        toState,
+        `transition to AUDIT_PENDING from ${fromState} requires reason="${RULES_REVISED_REASON}" and a ruleVersionId`
+      );
+    }
+  }
+
+  const transitionId = `lch_${crypto.randomUUID()}`;
+  db.prepare(
+    `INSERT INTO contract_lifecycle_history (
+      transition_id, market_id, from_state, to_state,
+      reason, actor, rule_version_id, transitioned_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(transitionId, marketId, fromState, toState, reason, actor, ruleVersionId, transitionedAt);
+
+  const inserted = db
+    .prepare(
+      `SELECT
+        transition_id, market_id, from_state, to_state,
+        reason, actor, rule_version_id, transitioned_at, created_at
+      FROM contract_lifecycle_history
+      WHERE transition_id = ?`
+    )
+    .get(transitionId) as unknown as RawLifecycleHistoryRow;
+
+  return mapRawLifecycleRow(inserted);
+}
+
+/**
+ * Validates and appends a contract lifecycle state transition to `contract_lifecycle_history`.
+ * Rejects any illegal transition with `IllegalContractLifecycleTransitionError`.
+ */
+export function transitionContractLifecycle(
+  db: DatabaseSync,
+  input: TransitionContractLifecycleInput
+): ContractLifecycleHistoryRecord {
   db.exec('BEGIN IMMEDIATE');
   try {
-    const latest = getLatestLifecycleRow(db, marketId);
-    if (!latest) {
-      throw new ContractLifecycleNotFoundError(marketId);
-    }
-
-    const fromState = latest.to_state;
-    const allowedTargets = CONTRACT_LIFECYCLE_TRANSITIONS[fromState];
-    if (!allowedTargets.includes(toState)) {
-      throw new IllegalContractLifecycleTransitionError(marketId, fromState, toState);
-    }
-
-    // Returning to AUDIT_PENDING from APPROVED or ACTIVE is strictly reserved for RULES_REVISED
-    if ((fromState === 'APPROVED' || fromState === 'ACTIVE') && toState === 'AUDIT_PENDING') {
-      if (reason !== RULES_REVISED_REASON || !ruleVersionId) {
-        throw new IllegalContractLifecycleTransitionError(
-          marketId,
-          fromState,
-          toState,
-          `transition to AUDIT_PENDING from ${fromState} requires reason="${RULES_REVISED_REASON}" and a ruleVersionId`
-        );
-      }
-    }
-
-    const transitionId = `lch_${crypto.randomUUID()}`;
-    db.prepare(
-      `INSERT INTO contract_lifecycle_history (
-        transition_id, market_id, from_state, to_state,
-        reason, actor, rule_version_id, transitioned_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(transitionId, marketId, fromState, toState, reason, actor, ruleVersionId, transitionedAt);
-
-    const inserted = db
-      .prepare(
-        `SELECT
-          transition_id, market_id, from_state, to_state,
-          reason, actor, rule_version_id, transitioned_at, created_at
-        FROM contract_lifecycle_history
-        WHERE transition_id = ?`
-      )
-      .get(transitionId) as unknown as RawLifecycleHistoryRow;
-
+    const record = transitionContractLifecycleInTx(db, input);
     db.exec('COMMIT');
-    return mapRawLifecycleRow(inserted);
+    return record;
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Ignore rollback error
+    }
+    throw err;
+  }
+}
+
+/**
+ * Conditionally transitions a contract from `ACTIVE` to `SETTLEMENT_PENDING` inside a single
+ * atomic `BEGIN IMMEDIATE` transaction ONLY IF its current state is strictly `ACTIVE`.
+ * Returns `null` without mutating state if the contract is in any other state.
+ */
+export function conditionalTransitionActiveToSettlementPending(
+  db: DatabaseSync,
+  input: {
+    readonly marketId: string;
+    readonly reason: string;
+    readonly actor: string;
+    readonly ruleVersionId?: string | null;
+    readonly transitionedAt?: string;
+  }
+): ContractLifecycleHistoryRecord | null {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const latest = getLatestLifecycleRow(db, input.marketId.trim());
+    if (!latest || latest.to_state !== 'ACTIVE') {
+      db.exec('COMMIT');
+      return null;
+    }
+    const record = transitionContractLifecycleInTx(db, {
+      marketId: input.marketId,
+      toState: 'SETTLEMENT_PENDING',
+      reason: input.reason,
+      actor: input.actor,
+      ruleVersionId: input.ruleVersionId,
+      transitionedAt: input.transitionedAt,
+    });
+    db.exec('COMMIT');
+    return record;
   } catch (err) {
     try {
       db.exec('ROLLBACK');
@@ -649,25 +703,53 @@ export function recordContractSettlement(
     settlementId = `set_${digest}`;
     const settlementPriceUsd = outcome === 'YES' ? 1 : 0;
 
-    db.prepare(
-      `INSERT INTO settlements (
-        settlement_id, venue, event_ticker, market_ticker, rule_version_id,
-        outcome, settlement_price_usd, settled_contracts, payout_usd,
-        raw_settlement_json, settled_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      settlementId,
-      venue,
-      eventTicker,
-      marketId,
-      ruleVersionId,
-      outcome,
-      settlementPriceUsd,
-      0,
-      0,
-      input.rawSettlementJson,
-      settledAt
-    );
+    const settlementCols = db
+      .prepare(`PRAGMA table_info(settlements)`)
+      .all() as unknown as Array<{ name: string }>;
+    const hasContractId = settlementCols.some((c) => c.name === 'contract_id');
+
+    if (hasContractId) {
+      db.prepare(
+        `INSERT INTO settlements (
+          settlement_id, venue, event_ticker, market_ticker, contract_id, rule_version_id,
+          outcome, settlement_price_usd, settled_contracts, payout_usd,
+          raw_settlement_json, settled_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        settlementId,
+        venue,
+        eventTicker,
+        marketId,
+        marketId,
+        ruleVersionId,
+        outcome,
+        settlementPriceUsd,
+        0,
+        0,
+        input.rawSettlementJson,
+        settledAt
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO settlements (
+          settlement_id, venue, event_ticker, market_ticker, rule_version_id,
+          outcome, settlement_price_usd, settled_contracts, payout_usd,
+          raw_settlement_json, settled_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        settlementId,
+        venue,
+        eventTicker,
+        marketId,
+        ruleVersionId,
+        outcome,
+        settlementPriceUsd,
+        0,
+        0,
+        input.rawSettlementJson,
+        settledAt
+      );
+    }
   }
 
   if (state !== targetState) {

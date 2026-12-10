@@ -32,6 +32,8 @@ export const FORECAST_ABSTENTION_REASON_CODES = [
   'INVALID_UNCERTAINTY_INTERVAL',
   'NO_AVAILABLE_STAGE_ESTIMATES',
   'ESTIMATOR_ABSTAINED',
+  'MISSING_FEATURE',
+  'QUANT_DEGENERACY_BREAKER_TRIPPED',
 ] as const;
 
 export type ForecastAbstentionReasonCode = (typeof FORECAST_ABSTENTION_REASON_CODES)[number];
@@ -180,6 +182,8 @@ export interface ForecastRecord {
   readonly referenceClass: ReferenceClass | null;
   readonly featureMetadata: Readonly<Record<string, unknown>> | null;
   readonly forecastTimestamp: string;
+  /** Optional append-only pointer to an earlier forecast_id superseded by this record (e.g. degeneracy breaker void). */
+  readonly supersedesForecastId?: string | null;
 }
 
 export interface ForecastEvaluationResult {

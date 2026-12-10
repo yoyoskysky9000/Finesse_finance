@@ -15,6 +15,7 @@ export {
   type PairedScoringSample,
   type PairedScoringSummary,
   type EventFamilyScoringSummary,
+  type ClusterBootstrapUnit,
   type ClusterBootstrapOptions,
   type ClusterBootstrapResult,
   type ParsedSampleDefinition,
@@ -55,6 +56,8 @@ export {
   parseExperimentSampleDefinition,
   findTimestampMatchedMarketReference,
   assembleExperimentEvaluationSet,
+  type MarketReferenceLookupOptions,
+  type AssembleEvaluationSetOptions,
 } from './outcomeJoin';
 
 export {

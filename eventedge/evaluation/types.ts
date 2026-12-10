@@ -42,6 +42,7 @@ export interface ScoringMetrics {
 export interface PairedScoringSample {
   readonly marketId: string;
   readonly eventFamilyId: string;
+  readonly eventId?: string;
   readonly forecastId: string;
   readonly forecastTimestamp: string;
   readonly modelProbability: number;
@@ -64,9 +65,13 @@ export interface EventFamilyScoringSummary extends PairedScoringSummary {
   readonly eventFamilyId: string;
 }
 
+export type ClusterBootstrapUnit = 'event_family_id' | 'event_id';
+
 export interface ClusterBootstrapOptions {
   readonly iterations?: number;
   readonly confidenceLevel?: number;
+  /** Cluster resampling unit: defaults to `'event_family_id'` (EE-04 uses `'event_id'`). */
+  readonly clusterBy?: ClusterBootstrapUnit;
 }
 
 export interface ClusterBootstrapResult {
@@ -77,7 +82,7 @@ export interface ClusterBootstrapResult {
   readonly iterations: number;
   readonly clusterCount: number;
   readonly sampleCount: number;
-  readonly resampleUnit: 'event_family_id';
+  readonly resampleUnit: ClusterBootstrapUnit;
   readonly seedExperimentId: string;
   readonly seedHex: string;
   readonly distinctReplicateSampleSizes: readonly number[];
@@ -267,6 +272,8 @@ export interface CalibrationProvenanceMetadata {
 export interface EvaluateExperimentOptions {
   readonly splitFractions?: CalibrationSplitFractions;
   readonly bootstrapIterations?: number;
+  readonly clusterBy?: ClusterBootstrapUnit;
+  readonly requireTwoSidedMidpoint?: boolean;
   readonly logLossClipEpsilon?: number;
   readonly persistCalibratedForecasts?: boolean;
   readonly calibratedAt?: string;
@@ -288,6 +295,8 @@ export interface KillGateEvaluation {
   readonly clusterBootstrapUpper95: number | null;
   readonly forwardBrierStrictlyBelowMarket: boolean;
   readonly clusteredCiUpperBelowZero: boolean;
+  readonly degeneracyBreakerTripCycles?: number;
+  readonly degeneracyKillTriggered?: boolean;
 }
 
 export interface ExperimentEvaluationReport {

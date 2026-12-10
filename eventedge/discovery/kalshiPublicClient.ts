@@ -847,3 +847,199 @@ export async function fetchPublicKalshiMarketByTicker(
     }`
   );
 }
+
+export interface KalshiSettledMarketsOptions extends KalshiPublicClientOptions {
+  readonly seriesTicker?: string;
+  readonly eventTicker?: string;
+  readonly minCloseTs?: number;
+  readonly maxCloseTs?: number;
+}
+
+export interface KalshiPublicSettledMarketsResult {
+  readonly baseUrlUsed: string;
+  readonly markets: readonly KalshiRawMarket[];
+  readonly pagesFetched: number;
+  readonly seriesPagesFetched: number;
+  readonly resolvedSeriesTickers: readonly string[];
+}
+
+/**
+ * Fetches paginated settled Kalshi markets from the unauthenticated public
+ * `GET /markets?status=settled` endpoint.
+ */
+export async function fetchSettledKalshiMarkets(
+  baseUrl: string,
+  options: KalshiSettledMarketsOptions = {}
+): Promise<{ markets: KalshiRawMarket[]; pagesFetched: number }> {
+  const safeBase = assertAllowedKalshiPublicBaseUrl(baseUrl);
+  const paceMs = options.rateLimitDelayMs ?? RATE_LIMIT_DELAY_MS;
+  const maxPages = Math.max(1, Math.floor(options.maxPagesPerEndpoint ?? 20));
+  const pageLimit = Math.max(1, Math.min(200, Math.floor(options.pageLimit ?? 200)));
+
+  const markets: KalshiRawMarket[] = [];
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  let pagesFetched = 0;
+
+  while (pagesFetched < maxPages) {
+    if (pagesFetched > 0 && paceMs > 0) {
+      await sleep(paceMs);
+    }
+    const qs = new URLSearchParams({
+      status: 'settled',
+      limit: String(pageLimit),
+    });
+    if (options.seriesTicker && options.seriesTicker.trim().length > 0) {
+      qs.set('series_ticker', options.seriesTicker.trim());
+    }
+    if (options.eventTicker && options.eventTicker.trim().length > 0) {
+      qs.set('event_ticker', options.eventTicker.trim());
+    }
+    if (typeof options.minCloseTs === 'number' && Number.isFinite(options.minCloseTs)) {
+      qs.set('min_close_ts', String(Math.floor(options.minCloseTs)));
+    }
+    if (typeof options.maxCloseTs === 'number' && Number.isFinite(options.maxCloseTs)) {
+      qs.set('max_close_ts', String(Math.floor(options.maxCloseTs)));
+    }
+    if (cursor) qs.set('cursor', cursor);
+
+    const payload = await fetchKalshiPublicEndpoint<{
+      markets?: KalshiRawMarket[];
+      cursor?: string;
+    }>(safeBase, `/markets?${qs.toString()}`, options);
+
+    pagesFetched += 1;
+    const pageMarkets = Array.isArray(payload.markets) ? payload.markets : [];
+    for (const m of pageMarkets) {
+      if (m && typeof m === 'object' && typeof m.ticker === 'string' && m.ticker.trim().length > 0) {
+        markets.push(m);
+      }
+    }
+
+    const nextCursor =
+      typeof payload.cursor === 'string' && payload.cursor.trim().length > 0
+        ? payload.cursor.trim()
+        : undefined;
+    if (!nextCursor || seenCursors.has(nextCursor) || pageMarkets.length === 0) {
+      break;
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+
+  return { markets, pagesFetched };
+}
+
+/**
+ * Fetches settled Kalshi markets across configured public base URLs (optionally scoped to
+ * `targetSeriesPrefixes`, `targetSeriesTickers`, `seriesTicker`, or `eventTicker`).
+ */
+export async function fetchPublicSettledKalshiMarkets(
+  options: KalshiSettledMarketsOptions = {}
+): Promise<KalshiPublicSettledMarketsResult> {
+  const candidateUrls =
+    options.baseUrls && options.baseUrls.length > 0
+      ? options.baseUrls
+      : KALSHI_PUBLIC_BASE_URLS;
+  const validatedUrls = candidateUrls.map((u) => assertAllowedKalshiPublicBaseUrl(u));
+
+  const targetSeriesPrefixes = Array.from(
+    new Set(
+      (options.targetSeriesPrefixes ?? [])
+        .map((p) => p.trim().toUpperCase())
+        .filter((p) => p.length > 0)
+    )
+  );
+  const explicitSeriesTickers = Array.from(
+    new Set(
+      [
+        ...(options.targetSeriesTickers ?? []),
+        ...(options.seriesTicker ? [options.seriesTicker] : []),
+      ]
+        .map((t) => t.trim().toUpperCase())
+        .filter((t) => t.length > 0)
+    )
+  );
+  const hasTargeting = targetSeriesPrefixes.length > 0 || explicitSeriesTickers.length > 0;
+
+  let lastError: unknown = null;
+  for (const baseUrl of validatedUrls) {
+    try {
+      const marketsByTicker = new Map<string, KalshiRawMarket>();
+      let pagesFetched = 0;
+      let seriesPagesFetched = 0;
+      const resolvedSeriesTickers: string[] = [];
+
+      if (hasTargeting) {
+        const seriesSet = new Set<string>();
+        const addSeries = (ticker: string) => {
+          const normalized = ticker.trim().toUpperCase();
+          if (normalized.length > 0 && !seriesSet.has(normalized)) {
+            seriesSet.add(normalized);
+            resolvedSeriesTickers.push(ticker.trim());
+          }
+        };
+
+        if (targetSeriesPrefixes.length > 0) {
+          const resolved = await resolveSeriesTickersByPrefixes(
+            baseUrl,
+            targetSeriesPrefixes,
+            options
+          );
+          seriesPagesFetched += resolved.pagesFetched;
+          for (const st of resolved.seriesTickers) {
+            addSeries(st);
+          }
+        }
+        for (const explicitTicker of explicitSeriesTickers) {
+          addSeries(explicitTicker);
+        }
+
+        const paceMs = options.rateLimitDelayMs ?? RATE_LIMIT_DELAY_MS;
+        for (let idx = 0; idx < resolvedSeriesTickers.length; idx += 1) {
+          if (idx > 0 && paceMs > 0) {
+            await sleep(paceMs);
+          }
+          const st = resolvedSeriesTickers[idx];
+          const res = await fetchSettledKalshiMarkets(baseUrl, {
+            ...options,
+            seriesTicker: st,
+          });
+          pagesFetched += res.pagesFetched;
+          for (const m of res.markets) {
+            marketsByTicker.set(m.ticker, {
+              ...m,
+              series_ticker: m.series_ticker ?? st,
+            });
+          }
+        }
+      } else {
+        const res = await fetchSettledKalshiMarkets(baseUrl, options);
+        pagesFetched += res.pagesFetched;
+        for (const m of res.markets) {
+          marketsByTicker.set(m.ticker, m);
+        }
+      }
+
+      return Object.freeze({
+        baseUrlUsed: baseUrl,
+        markets: Object.freeze(Array.from(marketsByTicker.values())),
+        pagesFetched,
+        seriesPagesFetched,
+        resolvedSeriesTickers: Object.freeze(resolvedSeriesTickers),
+      });
+    } catch (err) {
+      if (err instanceof EventEdgePublicClientViolationError) {
+        throw err;
+      }
+      lastError = err;
+    }
+  }
+
+  throw new Error(
+    `Failed to fetch settled Kalshi public markets from all configured base URLs: ${
+      lastError instanceof Error ? lastError.message : String(lastError)
+    }`
+  );
+}
+

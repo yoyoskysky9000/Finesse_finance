@@ -270,6 +270,14 @@ interface RawProbabilityForecastRow {
   reference_class_json: string | null;
   feature_metadata_json: string | null;
   forecast_timestamp: string;
+  supersedes_forecast_id?: string | null;
+}
+
+function hasSupersedesColumn(db: DatabaseSync): boolean {
+  const cols = db
+    .prepare(`PRAGMA table_info(probability_forecasts)`)
+    .all() as unknown as Array<{ name: string }>;
+  return cols.some((c) => c.name === 'supersedes_forecast_id');
 }
 
 function mapRawForecastRow(row: RawProbabilityForecastRow): PersistedForecastRecord {
@@ -320,23 +328,190 @@ function mapRawForecastRow(row: RawProbabilityForecastRow): PersistedForecastRec
       ? Object.freeze(JSON.parse(row.feature_metadata_json) as Record<string, unknown>)
       : null,
     forecastTimestamp: row.forecast_timestamp,
+    ...(row.supersedes_forecast_id !== undefined
+      ? { supersedesForecastId: row.supersedes_forecast_id }
+      : {}),
   });
+}
+
+export interface SaveForecastOptions {
+  /**
+   * When true (always enforced automatically for `EE-V1-BASERATE-04`), a numeric `p_ensemble`
+   * row MUST reference both a `p_base` and a `p_quant` row in `probability_forecasts` for the
+   * same experiment and market whose current post-supersession statuses are both `FORECAST`
+   * with non-null numeric probabilities.
+   */
+  readonly requireBothForecastStages?: boolean;
+}
+
+interface StageRefRow {
+  forecast_id: string;
+  experiment_id: string;
+  market_id: string;
+  forecast_stage: PersistedForecastStage;
+  status: 'FORECAST' | 'ABSTAINED';
+  probability: number | null;
+}
+
+/**
+ * Resolves the effective post-supersession status & probability of a persisted stage row
+ * by walking any append-only `supersedes_forecast_id` chain.
+ */
+function resolveEffectiveStageRow(
+  db: DatabaseSync,
+  forecastId: string,
+  supportsSupersedes: boolean
+): StageRefRow | null {
+  const baseRow = db
+    .prepare(
+      `SELECT forecast_id, experiment_id, market_id, forecast_stage, status, probability
+       FROM probability_forecasts
+       WHERE forecast_id = ?
+       LIMIT 1`
+    )
+    .get(forecastId) as unknown as StageRefRow | undefined;
+
+  if (!baseRow) return null;
+  if (!supportsSupersedes) return baseRow;
+
+  let current: StageRefRow = baseRow;
+  const visited = new Set<string>([current.forecast_id]);
+  while (true) {
+    const next = db
+      .prepare(
+        `SELECT forecast_id, experiment_id, market_id, forecast_stage, status, probability
+         FROM probability_forecasts
+         WHERE supersedes_forecast_id = ?
+         ORDER BY rowid DESC
+         LIMIT 1`
+      )
+      .get(current.forecast_id) as unknown as StageRefRow | undefined;
+    if (!next || visited.has(next.forecast_id)) {
+      break;
+    }
+    visited.add(next.forecast_id);
+    current = next;
+  }
+  return current;
+}
+
+/**
+ * Write-time persistence invariant for numeric `p_ensemble` rows:
+ * - For ANY experiment: if a numeric `p_ensemble` row references stage forecast IDs that exist in
+ *   `probability_forecasts` and any referenced stage row is currently `ABSTAINED` or has
+ *   `probability === null` (including after supersession), reject immediately.
+ * - For `EE-V1-BASERATE-04` (or when `requireBothForecastStages === true`): a numeric `p_ensemble`
+ *   row MUST reference BOTH an existing `p_base` row and an existing `p_quant` row for the same
+ *   `(experiment_id, market_id)`, BOTH currently `FORECAST` with non-null finite probabilities,
+ *   and MUST NOT set `singleStageFallback === true`.
+ */
+export function assertEnsembleStagePersistenceInvariant(
+  db: DatabaseSync,
+  record: ForecastRecord | PersistedForecastRecord,
+  options: SaveForecastOptions = {}
+): void {
+  if (record.forecastStage !== 'p_ensemble') {
+    return;
+  }
+  const isNumericEnsemble = record.status === 'FORECAST' || record.probability !== null;
+  if (!isNumericEnsemble) {
+    return;
+  }
+
+  const strictTwoStage =
+    record.experimentId.trim() === 'EE-V1-BASERATE-04' ||
+    options.requireBothForecastStages === true;
+
+  const violations: string[] = [];
+  if (strictTwoStage && record.ensembleMetadata?.singleStageFallback === true) {
+    violations.push(
+      'Numeric p_ensemble cannot set singleStageFallback=true when both stages are required.'
+    );
+  }
+
+  const supportsSupersedes = hasSupersedesColumn(db);
+  const componentIds = Array.isArray(record.componentForecastIds)
+    ? record.componentForecastIds.filter((id) => typeof id === 'string' && id.trim().length > 0)
+    : [];
+
+  let validBaseStageFound = false;
+  let validQuantStageFound = false;
+
+  for (const refId of componentIds) {
+    const resolved = resolveEffectiveStageRow(db, refId.trim(), supportsSupersedes);
+    if (!resolved) {
+      if (strictTwoStage) {
+        violations.push(
+          `Numeric p_ensemble references missing stage forecast "${refId}".`
+        );
+      }
+      continue;
+    }
+
+    if (
+      resolved.experiment_id !== record.experimentId.trim() ||
+      resolved.market_id !== record.marketId.trim()
+    ) {
+      violations.push(
+        `Referenced stage forecast "${refId}" belongs to (${resolved.experiment_id}, ${resolved.market_id}), not (${record.experimentId}, ${record.marketId}).`
+      );
+      continue;
+    }
+
+    const isStageForecastWithProb =
+      resolved.status === 'FORECAST' &&
+      typeof resolved.probability === 'number' &&
+      Number.isFinite(resolved.probability);
+
+    if (!isStageForecastWithProb) {
+      violations.push(
+        `Numeric p_ensemble rejected: referenced ${resolved.forecast_stage} row "${refId}" is currently ${resolved.status} (probability=${String(resolved.probability)}).`
+      );
+      continue;
+    }
+
+    if (resolved.forecast_stage === 'p_base') {
+      validBaseStageFound = true;
+    } else if (resolved.forecast_stage === 'p_quant') {
+      validQuantStageFound = true;
+    }
+  }
+
+  if (strictTwoStage) {
+    if (!validBaseStageFound) {
+      violations.push(
+        'Numeric p_ensemble requires a referenced p_base stage row currently in status FORECAST with non-null probability.'
+      );
+    }
+    if (!validQuantStageFound) {
+      violations.push(
+        'Numeric p_ensemble requires a referenced p_quant stage row currently in status FORECAST with non-null probability.'
+      );
+    }
+  }
+
+  if (violations.length > 0) {
+    throw new ForecastInvariantViolationError(violations);
+  }
 }
 
 /**
  * Append-only persistence of one EE-02 stage forecast record into `probability_forecasts`.
  *
- * Enforces three mandatory guards before writing:
+ * Enforces four mandatory guards before writing:
  * 1. Re-validates all EE-02 invariants (`ForecastInvariantViolationError`).
  * 2. Requires `record.experimentId` to exist in `experiments` (`UnregisteredExperimentError`).
  * 3. Requires `record.marketId` to be in an `APPROVED` (or later eligible) lifecycle state
  *    (`ContractNotEligibleForForecastError`).
+ * 4. Enforces the write-time `p_ensemble` referenced-stage persistence invariant
+ *    (`ForecastInvariantViolationError`).
  *
  * No update or delete operations exist on this repository.
  */
 export function saveForecast<T extends ForecastRecord | PersistedForecastRecord>(
   db: DatabaseSync,
-  record: T
+  record: T,
+  options: SaveForecastOptions = {}
 ): T {
   // 1. Re-check EE-02 invariants at the persistence boundary
   assertForecastRecordInvariants(record);
@@ -353,7 +528,10 @@ export function saveForecast<T extends ForecastRecord | PersistedForecastRecord>
     throw new ContractNotEligibleForForecastError(record.marketId, lifecycleState);
   }
 
-  // 4. Append-only parameterized insert into probability_forecasts
+  // 4. Write-time persistence invariant for numeric p_ensemble rows
+  assertEnsembleStagePersistenceInvariant(db, record, options);
+
+  // 5. Append-only parameterized insert into probability_forecasts
   persistForecastRecord(db, record as ForecastRecord);
   return record;
 }
@@ -375,6 +553,7 @@ export function getForecastsForExperiment(
   db: DatabaseSync,
   experimentId: string
 ): PersistedForecastRecord[] {
+  const extraCol = hasSupersedesColumn(db) ? ', supersedes_forecast_id' : '';
   const rows = db
     .prepare(
       `SELECT
@@ -388,7 +567,7 @@ export function getForecastsForExperiment(
         data_snapshot_id, base_rate_version, ensemble_version,
         rule_version_id, component_forecast_ids_json,
         ensemble_metadata_json, reference_class_json, feature_metadata_json,
-        forecast_timestamp
+        forecast_timestamp${extraCol}
       FROM probability_forecasts
       WHERE experiment_id = ?
       ORDER BY forecast_timestamp ASC, rowid ASC`
@@ -405,6 +584,7 @@ export function getEnsembleForMarket(
   db: DatabaseSync,
   marketId: string
 ): ForecastRecord | null {
+  const extraCol = hasSupersedesColumn(db) ? ', supersedes_forecast_id' : '';
   const row = db
     .prepare(
       `SELECT
@@ -418,7 +598,7 @@ export function getEnsembleForMarket(
         data_snapshot_id, base_rate_version, ensemble_version,
         rule_version_id, component_forecast_ids_json,
         ensemble_metadata_json, reference_class_json, feature_metadata_json,
-        forecast_timestamp
+        forecast_timestamp${extraCol}
       FROM probability_forecasts
       WHERE market_id = ? AND forecast_stage = 'p_ensemble'
       ORDER BY forecast_timestamp DESC, rowid DESC
@@ -429,8 +609,48 @@ export function getEnsembleForMarket(
   return row ? (mapRawForecastRow(row) as ForecastRecord) : null;
 }
 
+/**
+ * Returns the latest effective (post-supersession) row per stage for an `(experimentId, marketId)`.
+ */
+export function getEffectiveForecastsForExperimentMarket(
+  db: DatabaseSync,
+  experimentId: string,
+  marketId: string
+): Readonly<Partial<Record<PersistedForecastStage, PersistedForecastRecord>>> {
+  const extraCol = hasSupersedesColumn(db) ? ', supersedes_forecast_id' : '';
+  const rows = db
+    .prepare(
+      `SELECT
+        forecast_id, experiment_id, market_id, event_id,
+        event_family_id, event_family_derivation_version,
+        forecast_stage, status, probability,
+        uncertainty_lower, uncertainty_upper, uncertainty_method,
+        extreme_probability_justified, extreme_probability_justification,
+        abstention_reasons_json,
+        model_version, config_hash, code_commit_hash,
+        data_snapshot_id, base_rate_version, ensemble_version,
+        rule_version_id, component_forecast_ids_json,
+        ensemble_metadata_json, reference_class_json, feature_metadata_json,
+        forecast_timestamp${extraCol}
+      FROM probability_forecasts
+      WHERE experiment_id = ? AND market_id = ?
+      ORDER BY rowid ASC`
+    )
+    .all(experimentId.trim(), marketId.trim()) as unknown as RawProbabilityForecastRow[];
+
+  const latestByStage: Partial<Record<PersistedForecastStage, PersistedForecastRecord>> = {};
+  for (const row of rows) {
+    const mapped = mapRawForecastRow(row);
+    latestByStage[mapped.forecastStage] = mapped;
+  }
+  return Object.freeze(latestByStage);
+}
+
 export interface ForecastRepository {
-  readonly saveForecast: <T extends ForecastRecord | PersistedForecastRecord>(record: T) => T;
+  readonly saveForecast: <T extends ForecastRecord | PersistedForecastRecord>(
+    record: T,
+    options?: SaveForecastOptions
+  ) => T;
   readonly getForecastsForMarket: (marketId: string) => PersistedForecastRecord[];
   readonly getForecastsForExperiment: (experimentId: string) => PersistedForecastRecord[];
   readonly getEnsembleForMarket: (marketId: string) => ForecastRecord | null;
@@ -442,8 +662,10 @@ export interface ForecastRepository {
  */
 export function createForecastRepository(db: DatabaseSync): ForecastRepository {
   return Object.freeze({
-    saveForecast: <T extends ForecastRecord | PersistedForecastRecord>(record: T) =>
-      saveForecast(db, record),
+    saveForecast: <T extends ForecastRecord | PersistedForecastRecord>(
+      record: T,
+      options?: SaveForecastOptions
+    ) => saveForecast(db, record, options),
     getForecastsForMarket: (marketId: string) => getForecastsForMarket(db, marketId),
     getForecastsForExperiment: (experimentId: string) =>
       getForecastsForExperiment(db, experimentId),

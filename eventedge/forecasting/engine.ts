@@ -831,11 +831,67 @@ export function evaluatePriceBlindForecast(
   });
 }
 
+function hasProbabilityForecastSupersedesColumn(db: DatabaseSync): boolean {
+  const cols = db
+    .prepare(`PRAGMA table_info(probability_forecasts)`)
+    .all() as unknown as Array<{ name: string }>;
+  return cols.some((c) => c.name === 'supersedes_forecast_id');
+}
+
 /**
  * Inserts a single immutable forecast record into `probability_forecasts`.
  * Strictly append-only: never updates or replaces existing rows.
  */
 export function persistForecastRecord(db: DatabaseSync, record: ForecastRecord): void {
+  const hasSupersedes = hasProbabilityForecastSupersedesColumn(db);
+  if (hasSupersedes) {
+    db.prepare(
+      `INSERT INTO probability_forecasts (
+        forecast_id, experiment_id, market_id, event_id,
+        event_family_id, event_family_derivation_version,
+        forecast_stage, status, probability,
+        uncertainty_lower, uncertainty_upper, uncertainty_method,
+        extreme_probability_justified, extreme_probability_justification,
+        abstention_reasons_json,
+        model_version, config_hash, code_commit_hash,
+        data_snapshot_id, base_rate_version, ensemble_version,
+        rule_version_id, component_forecast_ids_json,
+        ensemble_metadata_json, reference_class_json, feature_metadata_json,
+        forecast_timestamp, supersedes_forecast_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      record.forecastId,
+      record.experimentId,
+      record.marketId,
+      record.eventId,
+      record.eventFamilyId,
+      record.eventFamilyDerivationVersion,
+      record.forecastStage,
+      record.status,
+      record.probability,
+      record.uncertaintyInterval?.lower ?? null,
+      record.uncertaintyInterval?.upper ?? null,
+      record.uncertaintyInterval?.method ?? null,
+      record.extremeProbabilityJustified ? 1 : 0,
+      record.extremeProbabilityJustification,
+      JSON.stringify(record.abstentionReasons),
+      record.modelVersion,
+      record.configHash,
+      record.codeCommitHash,
+      record.dataSnapshotId,
+      record.baseRateVersion,
+      record.ensembleVersion,
+      record.ruleVersionId,
+      JSON.stringify(record.componentForecastIds),
+      record.ensembleMetadata ? JSON.stringify(record.ensembleMetadata) : null,
+      record.referenceClass ? JSON.stringify(record.referenceClass) : null,
+      record.featureMetadata ? JSON.stringify(record.featureMetadata) : null,
+      record.forecastTimestamp,
+      record.supersedesForecastId ?? null
+    );
+    return;
+  }
+
   db.prepare(
     `INSERT INTO probability_forecasts (
       forecast_id, experiment_id, market_id, event_id,
@@ -947,6 +1003,7 @@ interface RawProbabilityForecastRow {
   reference_class_json: string | null;
   feature_metadata_json: string | null;
   forecast_timestamp: string;
+  supersedes_forecast_id?: string | null;
 }
 
 function mapRawForecastRow(row: RawProbabilityForecastRow): ForecastRecord {
@@ -997,6 +1054,9 @@ function mapRawForecastRow(row: RawProbabilityForecastRow): ForecastRecord {
       ? Object.freeze(JSON.parse(row.feature_metadata_json) as Record<string, unknown>)
       : null,
     forecastTimestamp: row.forecast_timestamp,
+    ...(row.supersedes_forecast_id !== undefined
+      ? { supersedesForecastId: row.supersedes_forecast_id }
+      : {}),
   });
 }
 
@@ -1007,6 +1067,7 @@ export function listForecastsForMarket(
   db: DatabaseSync,
   marketId: string
 ): ForecastRecord[] {
+  const extraCol = hasProbabilityForecastSupersedesColumn(db) ? ', supersedes_forecast_id' : '';
   const rows = db
     .prepare(
       `SELECT
@@ -1020,7 +1081,7 @@ export function listForecastsForMarket(
         data_snapshot_id, base_rate_version, ensemble_version,
         rule_version_id, component_forecast_ids_json,
         ensemble_metadata_json, reference_class_json, feature_metadata_json,
-        forecast_timestamp
+        forecast_timestamp${extraCol}
       FROM probability_forecasts
       WHERE market_id = ?
       ORDER BY forecast_timestamp ASC, rowid ASC`

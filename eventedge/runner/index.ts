@@ -52,3 +52,30 @@ export {
   type CreateThirdExperimentConfigOptions,
   type RegisterThirdExperimentOptions,
 } from './registerThirdExperiment';
+
+export {
+  FOURTH_EXPERIMENT_ID,
+  FOURTH_EXPERIMENT_RUN_MODE,
+  FOURTH_EXPERIMENT,
+  createFourthExperimentConfig,
+  registerFourthExperiment,
+  type FourthPreRegisteredExperimentSpec,
+  type CreateFourthExperimentConfigOptions,
+  type RegisterFourthExperimentOptions,
+} from './registerFourthExperiment';
+
+export {
+  EE04_CYCLE_STEPS,
+  Ee04CycleLockError,
+  runEe04SettlementSweep,
+  runEe04Cycle,
+  type Ee04CycleStepName,
+  type Ee04CycleEventType,
+  type Ee04CycleFixtures,
+  type RunEe04CycleInput,
+  type Ee04AuditSummary,
+  type Ee04SettlementSweepResult,
+  type Ee04MarketOutcomeStatus,
+  type Ee04MarketOutcome,
+  type Ee04CycleReport,
+} from './ee04Runner';

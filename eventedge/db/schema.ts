@@ -39,6 +39,8 @@ export const EVENTEDGE_LEDGER_TABLES = [
   'shadow_orders',
   'shadow_fills',
   'risk_state_history',
+  'historical_family_outcomes',
+  'ee04_cycle_events',
 ] as const;
 
 export type EventEdgeLedgerTable = (typeof EVENTEDGE_LEDGER_TABLES)[number];
@@ -867,6 +869,113 @@ const V8_EE09_STATEMENTS: readonly string[] = [
    END;`,
 ];
 
+const V9_EE04_EXPERIMENT_STATEMENTS: readonly string[] = [
+  // 23. Append-only historical settled outcomes for EE-04 point-in-time base rates & quant features.
+  // Corrections arrive strictly as superseding rows (never in-place UPDATE/DELETE).
+  `CREATE TABLE IF NOT EXISTS historical_family_outcomes (
+    outcome_row_id TEXT PRIMARY KEY,
+    family TEXT NOT NULL,
+    term_key TEXT,
+    market_ticker TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    outcome_yes INTEGER NOT NULL CHECK (outcome_yes IN (0, 1)),
+    close_time TEXT NOT NULL,
+    source TEXT NOT NULL,
+    ingested_at TEXT NOT NULL,
+    supersedes_row_id TEXT REFERENCES historical_family_outcomes(outcome_row_id),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_ee_hist_outcomes_family_close
+    ON historical_family_outcomes (family, close_time, ingested_at);`,
+  `CREATE INDEX IF NOT EXISTS idx_ee_hist_outcomes_family_term_close
+    ON historical_family_outcomes (family, term_key, close_time, ingested_at);`,
+  `CREATE INDEX IF NOT EXISTS idx_ee_hist_outcomes_market_ingested
+    ON historical_family_outcomes (market_ticker, ingested_at);`,
+  `CREATE INDEX IF NOT EXISTS idx_ee_hist_outcomes_event
+    ON historical_family_outcomes (event_id);`,
+  ...buildImmutabilityTriggers('historical_family_outcomes'),
+
+  // 24. Append-only EE-04 cycle audit, degeneracy breaker trips, and downstream settlement correction flags
+  `CREATE TABLE IF NOT EXISTS ee04_cycle_events (
+    event_row_id TEXT PRIMARY KEY,
+    experiment_id TEXT NOT NULL,
+    cycle_id TEXT NOT NULL,
+    event_type TEXT NOT NULL CHECK (
+      event_type IN (
+        'PRE_CYCLE_AUDIT',
+        'END_OF_CYCLE_AUDIT',
+        'DEGENERACY_BREAKER_TRIP',
+        'SETTLEMENT_CORRECTED_DOWNSTREAM',
+        'PARTIAL_WRITE_VOIDED'
+      )
+    ),
+    event_id TEXT,
+    contract_id TEXT,
+    details_json TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_ee04_cycle_events_exp_type
+    ON ee04_cycle_events (experiment_id, event_type, recorded_at);`,
+  `CREATE INDEX IF NOT EXISTS idx_ee04_cycle_events_cycle
+    ON ee04_cycle_events (cycle_id, event_type);`,
+  ...buildImmutabilityTriggers('ee04_cycle_events'),
+
+  // Forward-only supersession pointer on probability_forecasts (for append-only voiding/breaker cascades)
+  `ALTER TABLE probability_forecasts ADD COLUMN supersedes_forecast_id TEXT REFERENCES probability_forecasts(forecast_id);`,
+  `CREATE INDEX IF NOT EXISTS idx_ee_prob_forecasts_supersedes
+    ON probability_forecasts (supersedes_forecast_id);`,
+
+  // Forward-only contract_id uniqueness constraint on settlements
+  `ALTER TABLE settlements ADD COLUMN contract_id TEXT;`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_ee_settlements_contract_id_unique
+    ON settlements (contract_id) WHERE contract_id IS NOT NULL;`,
+
+  // Write-time DB invariant for EE-V1-BASERATE-04: numeric p_ensemble requires BOTH referenced
+  // p_base and p_quant rows to exist, be status='FORECAST' with non-null probability, and not be
+  // superseded to a non-FORECAST/null state.
+  `CREATE TRIGGER IF NOT EXISTS trg_prob_forecasts_ee04_ensemble_invariant
+   BEFORE INSERT ON probability_forecasts
+   WHEN NEW.experiment_id = 'EE-V1-BASERATE-04'
+     AND NEW.forecast_stage = 'p_ensemble'
+     AND (NEW.status = 'FORECAST' OR NEW.probability IS NOT NULL)
+   BEGIN
+     SELECT CASE
+       WHEN NOT EXISTS (
+         SELECT 1
+         FROM json_each(NEW.component_forecast_ids_json) je
+         INNER JOIN probability_forecasts s ON s.forecast_id = je.value
+         WHERE s.experiment_id = NEW.experiment_id
+           AND s.market_id = NEW.market_id
+           AND s.forecast_stage = 'p_base'
+           AND s.status = 'FORECAST'
+           AND s.probability IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM probability_forecasts sup
+             WHERE sup.supersedes_forecast_id = s.forecast_id
+               AND (sup.status != 'FORECAST' OR sup.probability IS NULL)
+           )
+       )
+       OR NOT EXISTS (
+         SELECT 1
+         FROM json_each(NEW.component_forecast_ids_json) je
+         INNER JOIN probability_forecasts s ON s.forecast_id = je.value
+         WHERE s.experiment_id = NEW.experiment_id
+           AND s.market_id = NEW.market_id
+           AND s.forecast_stage = 'p_quant'
+           AND s.status = 'FORECAST'
+           AND s.probability IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM probability_forecasts sup
+             WHERE sup.supersedes_forecast_id = s.forecast_id
+               AND (sup.status != 'FORECAST' OR sup.probability IS NULL)
+           )
+       )
+       THEN RAISE(ABORT, 'EE-04 persistence invariant violation: numeric p_ensemble requires both referenced p_base and p_quant stage rows to be FORECAST with non-null probability')
+     END;
+   END;`,
+];
+
 export const EVENTEDGE_MIGRATIONS: readonly EventEdgeMigration[] = Object.freeze([
   Object.freeze({
     version: 1,
@@ -907,5 +1016,10 @@ export const EVENTEDGE_MIGRATIONS: readonly EventEdgeMigration[] = Object.freeze
     version: 8,
     name: '008_ee09_discovery_provenance_and_experiment_supersession',
     statements: Object.freeze([...V8_EE09_STATEMENTS]),
+  }),
+  Object.freeze({
+    version: 9,
+    name: '009_ee04_historical_outcomes_supersession_and_settlement_constraints',
+    statements: Object.freeze([...V9_EE04_EXPERIMENT_STATEMENTS]),
   }),
 ]);

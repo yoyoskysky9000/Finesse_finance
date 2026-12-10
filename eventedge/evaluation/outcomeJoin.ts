@@ -147,14 +147,25 @@ interface SnapshotCandidateRow {
   captured_at: string;
 }
 
+export interface MarketReferenceLookupOptions {
+  /** When true (automatically enabled for EE-V1-BASERATE-04), require a valid two-sided YES bid & ask midpoint (no YES_ASK fallback). */
+  readonly requireTwoSidedMidpoint?: boolean;
+  /** Optional frozen snapshot_id attached to the forecast; if that snapshot exists in market_snapshots, evaluate strictly against it. */
+  readonly frozenSnapshotId?: string | null;
+}
+
 /**
  * Finds the market's YES mid/ask snapshot closest to, but strictly NOT AFTER, `forecastTimestamp`.
  * This benchmark is evaluation-only and is never persisted back into forecast records.
+ *
+ * When `options.requireTwoSidedMidpoint === true` (EE-04), strictly requires BOTH valid `yes_bid_usd`
+ * and `yes_ask_usd` (`0 <= bid <= ask <= 1`) from the frozen snapshot — never falls back to one-sided ask.
  */
 export function findTimestampMatchedMarketReference(
   db: DatabaseSync,
   marketId: string,
-  forecastTimestamp: string
+  forecastTimestamp: string,
+  options: MarketReferenceLookupOptions = {}
 ): {
   readonly snapshotId: string;
   readonly capturedAt: string;
@@ -166,18 +177,72 @@ export function findTimestampMatchedMarketReference(
     return null;
   }
 
+  const requireTwoSided = options.requireTwoSidedMidpoint === true;
+  const frozenSnapshotId =
+    typeof options.frozenSnapshotId === 'string' && options.frozenSnapshotId.trim().length > 0
+      ? options.frozenSnapshotId.trim()
+      : null;
+
+  // If EE-04 frozen snapshot ID exists in market_snapshots, evaluate strictly against that exact snapshot.
+  if (requireTwoSided && frozenSnapshotId) {
+    const exactFrozen = db
+      .prepare(
+        `SELECT snapshot_id, market_ticker, yes_bid_usd, yes_ask_usd, captured_at
+         FROM market_snapshots
+         WHERE snapshot_id = ? AND market_ticker = ?
+         LIMIT 1`
+      )
+      .get(frozenSnapshotId, marketId.trim()) as unknown as SnapshotCandidateRow | undefined;
+
+    if (exactFrozen) {
+      const snapEpochMs = Date.parse(exactFrozen.captured_at);
+      if (!Number.isFinite(snapEpochMs) || snapEpochMs > forecastEpochMs) {
+        return null;
+      }
+      const bid = exactFrozen.yes_bid_usd === null ? null : Number(exactFrozen.yes_bid_usd);
+      const ask = exactFrozen.yes_ask_usd === null ? null : Number(exactFrozen.yes_ask_usd);
+      if (
+        bid !== null &&
+        ask !== null &&
+        Number.isFinite(bid) &&
+        Number.isFinite(ask) &&
+        bid >= 0 &&
+        bid <= 1 &&
+        ask >= 0 &&
+        ask <= 1 &&
+        bid <= ask
+      ) {
+        return Object.freeze({
+          snapshotId: exactFrozen.snapshot_id,
+          capturedAt: exactFrozen.captured_at,
+          probability: (bid + ask) / 2,
+          method: 'YES_MID' as const,
+        });
+      }
+      // Frozen snapshot exists but lacks a two-sided quote -> exclude (do not borrow another snapshot)
+      return null;
+    }
+  }
+
   // Pull candidate snapshots ordered newest-first; filter both in SQL and with exact Date.parse
   // so mixed ISO timezone representations can never leak a post-forecast snapshot.
   const rows = db
     .prepare(
-      `SELECT snapshot_id, market_ticker, yes_bid_usd, yes_ask_usd, captured_at
-       FROM market_snapshots
-       WHERE market_ticker = ?
-         AND (
-           (yes_bid_usd IS NOT NULL AND yes_ask_usd IS NOT NULL)
-           OR yes_ask_usd IS NOT NULL
-         )
-       ORDER BY captured_at DESC, rowid DESC`
+      requireTwoSided
+        ? `SELECT snapshot_id, market_ticker, yes_bid_usd, yes_ask_usd, captured_at
+           FROM market_snapshots
+           WHERE market_ticker = ?
+             AND yes_bid_usd IS NOT NULL
+             AND yes_ask_usd IS NOT NULL
+           ORDER BY captured_at DESC, rowid DESC`
+        : `SELECT snapshot_id, market_ticker, yes_bid_usd, yes_ask_usd, captured_at
+           FROM market_snapshots
+           WHERE market_ticker = ?
+             AND (
+               (yes_bid_usd IS NOT NULL AND yes_ask_usd IS NOT NULL)
+               OR yes_ask_usd IS NOT NULL
+             )
+           ORDER BY captured_at DESC, rowid DESC`
     )
     .all(marketId.trim()) as unknown as SnapshotCandidateRow[];
 
@@ -214,7 +279,7 @@ export function findTimestampMatchedMarketReference(
     ) {
       probability = (bid + ask) / 2;
       method = 'YES_MID';
-    } else if (ask !== null && Number.isFinite(ask) && ask >= 0 && ask <= 1) {
+    } else if (!requireTwoSided && ask !== null && Number.isFinite(ask) && ask >= 0 && ask <= 1) {
       probability = ask;
       method = 'YES_ASK';
     }
@@ -253,15 +318,23 @@ export function findTimestampMatchedMarketReference(
  * - Separately reports and excludes DISPUTED/VOIDED contracts from scoring.
  * - Keeps ABSTAINED forecasts visible in the denominator report (never silently dropped).
  */
+export interface AssembleEvaluationSetOptions {
+  /** Require a two-sided YES bid/ask midpoint from the frozen snapshot (automatically true for EE-V1-BASERATE-04). */
+  readonly requireTwoSidedMidpoint?: boolean;
+}
+
 export function assembleExperimentEvaluationSet(
   db: DatabaseSync,
-  experimentId: string
+  experimentId: string,
+  options: AssembleEvaluationSetOptions = {}
 ): OutcomeJoinResult {
   const trimmedExperimentId = experimentId.trim();
   const experiment = getExperiment(db, trimmedExperimentId);
   if (!experiment) {
     throw new ExperimentNotFoundError(trimmedExperimentId);
   }
+  const requireTwoSidedMidpoint =
+    options.requireTwoSidedMidpoint ?? trimmedExperimentId === 'EE-V1-BASERATE-04';
 
   const parsedDefinition = parseExperimentSampleDefinition(
     experiment.sampleDefinition,
@@ -270,6 +343,14 @@ export function assembleExperimentEvaluationSet(
 
   // 1. Read all forecasts for this experiment through EE-03 persistence
   const allExperimentForecasts = getForecastsForExperiment(db, trimmedExperimentId);
+
+  // Track any superseded forecast IDs so voided rows are excluded from active counts
+  const supersededIds = new Set<string>();
+  for (const fc of allExperimentForecasts) {
+    if (typeof fc.supersedesForecastId === 'string' && fc.supersedesForecastId.trim().length > 0) {
+      supersededIds.add(fc.supersedesForecastId.trim());
+    }
+  }
 
   // Latest p_ensemble record per market for this experiment + exact singleStageFallback row count
   const latestEnsembleByMarket = new Map<string, ForecastRecord>();
@@ -284,7 +365,7 @@ export function assembleExperimentEvaluationSet(
     if (fc.forecastStage === 'p_ensemble') {
       const ensembleRecord = fc as ForecastRecord;
       latestEnsembleByMarket.set(fc.marketId, ensembleRecord);
-      if (ensembleRecord.status === 'FORECAST') {
+      if (!supersededIds.has(ensembleRecord.forecastId) && ensembleRecord.status === 'FORECAST') {
         totalEnsembleForecastCount += 1;
         if (isSingleStageFallbackEnsemble(ensembleRecord)) {
           singleStageFallbackForecastCount += 1;
@@ -510,11 +591,18 @@ export function assembleExperimentEvaluationSet(
       continue;
     }
 
-    // Join timestamp-matched market reference snapshot (closest <= forecast_timestamp)
+    // Join timestamp-matched market reference snapshot (closest <= forecast_timestamp;
+    // for EE-04 strictly two-sided YES bid/ask midpoint on the frozen snapshot)
     const marketRef = findTimestampMatchedMarketReference(
       db,
       marketId,
-      ensemble.forecastTimestamp
+      ensemble.forecastTimestamp,
+      requireTwoSidedMidpoint
+        ? {
+            requireTwoSidedMidpoint: true,
+            frozenSnapshotId: ensemble.dataSnapshotId,
+          }
+        : undefined
     );
 
     if (!marketRef) {
@@ -525,7 +613,9 @@ export function assembleExperimentEvaluationSet(
           forecastId: ensemble.forecastId,
           forecastTimestamp: ensemble.forecastTimestamp,
           outcome,
-          reason: 'No market_snapshots row with valid YES bid/ask at or before forecast_timestamp.',
+          reason: requireTwoSidedMidpoint
+            ? 'Excluded from EE-04 gate sample (not an abstention): frozen snapshot lacks a valid two-sided YES bid/ask midpoint.'
+            : 'No market_snapshots row with valid YES bid/ask at or before forecast_timestamp.',
         })
       );
       continue;
