@@ -23,7 +23,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  EVENTEDGE_MIGRATIONS,
+  EVENTEDGE_LEDGER_EXPORT_SCHEMA_VERSION,
   initializeEventEdgeLedger,
   registerThirdExperiment,
   resetLedgerWipeGuardForTests,
@@ -185,7 +185,7 @@ async function runSuite(): Promise<void> {
     return null;
   });
 
-  const latestSchemaVersion = EVENTEDGE_MIGRATIONS[EVENTEDGE_MIGRATIONS.length - 1].version;
+  const latestSchemaVersion = EVENTEDGE_LEDGER_EXPORT_SCHEMA_VERSION;
 
   try {
     resetLedgerWipeGuardForTests();
@@ -248,10 +248,20 @@ async function runSuite(): Promise<void> {
       assert.equal(statusPayload.counts.forecasts, exportPayload.counts.forecasts);
       assert.equal(statusPayload.counts.contracts, exportPayload.counts.contracts);
       assert.equal(statusPayload.counts.settlements, exportPayload.counts.settlements);
+      assert.equal(statusPayload.counts.market_snapshots, exportPayload.counts.market_snapshots);
+      assert.equal(
+        statusPayload.counts.settlement_rule_versions,
+        exportPayload.counts.settlement_rule_versions
+      );
+      assert.equal(
+        statusPayload.counts.experiment_status_history,
+        exportPayload.counts.experiment_status_history
+      );
       assert.equal(statusPayload.counts.experiments, 1);
       assert.equal(statusPayload.counts.forecasts, 4);
       assert.equal(statusPayload.counts.contracts, 2);
       assert.equal(statusPayload.counts.settlements, 1);
+      assert.equal(statusPayload.counts.experiment_status_history, 1);
 
       // Exact per-experiment per-stage forecast counts
       assert.deepEqual(statusPayload.counts.forecasts_by_experiment[seeded.experimentId], {
@@ -315,6 +325,15 @@ async function runSuite(): Promise<void> {
       assert.equal(statusPayload.counts.forecasts, exportPayload.counts.forecasts);
       assert.equal(statusPayload.counts.contracts, exportPayload.counts.contracts);
       assert.equal(statusPayload.counts.settlements, exportPayload.counts.settlements);
+      assert.equal(statusPayload.counts.market_snapshots, exportPayload.counts.market_snapshots);
+      assert.equal(
+        statusPayload.counts.settlement_rule_versions,
+        exportPayload.counts.settlement_rule_versions
+      );
+      assert.equal(
+        statusPayload.counts.experiment_status_history,
+        exportPayload.counts.experiment_status_history
+      );
       assert.equal(statusPayload.checksum_sha256, exportPayload.checksum_sha256);
       assert.equal(statusPayload.LEDGER_WIPE_DETECTED, false);
 

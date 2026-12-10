@@ -25,7 +25,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  EVENTEDGE_MIGRATIONS,
+  EVENTEDGE_LEDGER_EXPORT_SCHEMA_VERSION,
   exportEventEdgeLedgerFromPath,
   initializeEventEdgeLedger,
   registerExperiment,
@@ -143,16 +143,20 @@ function assertDeleteTriggersIntact(dbPath: string): void {
          WHERE type = 'trigger'
            AND name IN (
              'trg_experiments_no_delete',
+             'trg_experiment_status_history_no_delete',
+             'trg_market_snapshots_no_delete',
+             'trg_settlement_rule_versions_no_delete',
              'trg_probability_forecasts_no_delete',
              'trg_contract_lifecycle_history_no_delete',
-             'trg_settlements_no_delete'
+             'trg_settlements_no_delete',
+             'trg_settlement_rule_versions_lifecycle_revision'
            )`
       )
       .all() as unknown as Array<{ name: string }>;
     assert.equal(
       triggers.length,
-      4,
-      `Expected all 4 BEFORE DELETE immutability triggers intact, found ${triggers.length}`
+      8,
+      `Expected all 7 BEFORE DELETE immutability triggers + lifecycle revision hook intact, found ${triggers.length}`
     );
 
     assert.throws(
@@ -184,7 +188,7 @@ async function runSuite(): Promise<void> {
   });
 
   const previousLedgerEnv = process.env.EVENTEDGE_LEDGER_DB;
-  const latestSchemaVersion = EVENTEDGE_MIGRATIONS[EVENTEDGE_MIGRATIONS.length - 1].version;
+  const latestSchemaVersion = EVENTEDGE_LEDGER_EXPORT_SCHEMA_VERSION;
 
   try {
     // Prepare two distinct valid exported snapshots (A and B)
@@ -248,6 +252,9 @@ async function runSuite(): Promise<void> {
       forecasts: 0,
       contracts: 0,
       settlements: 0,
+      market_snapshots: 0,
+      settlement_rule_versions: 0,
+      experiment_status_history: 0,
     });
     console.log('  [PASS] 2) Corrupted checksum rejected with HTTP 400 (CHECKSUM_MISMATCH) and left empty ledger untouched');
 
@@ -303,6 +310,9 @@ async function runSuite(): Promise<void> {
       forecasts: 1,
       contracts: 1,
       settlements: 1,
+      market_snapshots: 0,
+      settlement_rule_versions: 0,
+      experiment_status_history: 0,
     });
     assert.equal(importABody.checksum_sha256, snapshotA.checksum_sha256);
 

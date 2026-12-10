@@ -24,7 +24,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  EVENTEDGE_MIGRATIONS,
+  EVENTEDGE_LEDGER_EXPORT_SCHEMA_VERSION,
   canonicalJsonStringify,
   computeEventEdgeLedgerExportChecksum,
   exportEventEdgeLedgerFromPath,
@@ -59,8 +59,11 @@ function independentCanonicalJson(value: unknown): string {
 function independentSha256OfTables(payload: EventEdgeLedgerExportPayload): string {
   const canonical = independentCanonicalJson({
     contracts: payload.contracts,
+    experiment_status_history: payload.experiment_status_history,
     experiments: payload.experiments,
     forecasts: payload.forecasts,
+    market_snapshots: payload.market_snapshots,
+    settlement_rule_versions: payload.settlement_rule_versions,
     settlements: payload.settlements,
   });
   return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
@@ -204,9 +207,9 @@ async function runSuite(): Promise<void> {
     assert.equal(exportRes.headers.get('cache-control'), 'no-store');
 
     const payload = (await exportRes.json()) as EventEdgeLedgerExportPayload;
-    const latestMigrationVersion = EVENTEDGE_MIGRATIONS[EVENTEDGE_MIGRATIONS.length - 1].version;
+    const expectedExportSchemaVersion = EVENTEDGE_LEDGER_EXPORT_SCHEMA_VERSION;
 
-    assert.equal(payload.schema_version, latestMigrationVersion);
+    assert.equal(payload.schema_version, expectedExportSchemaVersion);
     assert.equal(Number.isInteger(payload.schema_version), true);
     assert.match(
       payload.exported_at,
@@ -218,6 +221,9 @@ async function runSuite(): Promise<void> {
       forecasts: 1,
       contracts: 1,
       settlements: 1,
+      market_snapshots: 0,
+      settlement_rule_versions: 0,
+      experiment_status_history: 0,
     });
 
     assert.equal(payload.experiments.length, 1);
@@ -245,7 +251,7 @@ async function runSuite(): Promise<void> {
     assert.equal(payload.settlements[0].outcome, 'YES');
     assert.equal(payload.settlements[0].payout_usd, 10);
 
-    // Independent checksum verification over canonical JSON of the 4 table arrays only
+    // Independent checksum verification over canonical JSON of the 7 table arrays only
     const expectedChecksum = independentSha256OfTables(payload);
     assert.match(payload.checksum_sha256, /^[0-9a-f]{64}$/);
     assert.equal(payload.checksum_sha256, expectedChecksum);
@@ -256,14 +262,20 @@ async function runSuite(): Promise<void> {
         forecasts: payload.forecasts,
         contracts: payload.contracts,
         settlements: payload.settlements,
+        market_snapshots: payload.market_snapshots,
+        settlement_rule_versions: payload.settlement_rule_versions,
+        experiment_status_history: payload.experiment_status_history,
       })
     );
 
     // Verify canonical JSON has no whitespace and checksum is invariant to exported_at
     const canonicalStr = canonicalJsonStringify({
       contracts: payload.contracts,
+      experiment_status_history: payload.experiment_status_history,
       experiments: payload.experiments,
       forecasts: payload.forecasts,
+      market_snapshots: payload.market_snapshots,
+      settlement_rule_versions: payload.settlement_rule_versions,
       settlements: payload.settlements,
     });
     assert.equal(canonicalStr.includes('": '), false, 'Canonical JSON must have no whitespace');
@@ -293,11 +305,17 @@ async function runSuite(): Promise<void> {
       forecasts: 0,
       contracts: 0,
       settlements: 0,
+      market_snapshots: 0,
+      settlement_rule_versions: 0,
+      experiment_status_history: 0,
     });
     assert.deepEqual(barePayload.experiments, []);
     assert.deepEqual(barePayload.forecasts, []);
     assert.deepEqual(barePayload.contracts, []);
     assert.deepEqual(barePayload.settlements, []);
+    assert.deepEqual(barePayload.market_snapshots, []);
+    assert.deepEqual(barePayload.settlement_rule_versions, []);
+    assert.deepEqual(barePayload.experiment_status_history, []);
     assert.equal(barePayload.checksum_sha256, independentSha256OfTables(barePayload));
 
     const missingPath = path.join(tempEnvDir, 'does_not_exist.sqlite');
@@ -309,7 +327,7 @@ async function runSuite(): Promise<void> {
     console.log('  [PASS] 3) Missing tables and missing database files export empty arrays with verified checksum');
 
     // -------------------------------------------------------------------------
-    // 4) CHECK 1: Current workspace ledger returns counts all zero + valid checksum
+    // 4) CHECK 1: Current workspace ledger returns consistent counts + valid checksum
     // -------------------------------------------------------------------------
     if (previousLedgerEnv === undefined) {
       delete process.env.EVENTEDGE_LEDGER_DB;
@@ -322,17 +340,20 @@ async function runSuite(): Promise<void> {
     });
     assert.equal(currentRes.status, 200);
     const currentPayload = (await currentRes.json()) as EventEdgeLedgerExportPayload;
-    assert.equal(currentPayload.schema_version, latestMigrationVersion);
+    assert.equal(currentPayload.schema_version, expectedExportSchemaVersion);
     assert.deepEqual(currentPayload.counts, {
       experiments: currentPayload.experiments.length,
       forecasts: currentPayload.forecasts.length,
       contracts: currentPayload.contracts.length,
       settlements: currentPayload.settlements.length,
+      market_snapshots: currentPayload.market_snapshots.length,
+      settlement_rule_versions: currentPayload.settlement_rule_versions.length,
+      experiment_status_history: currentPayload.experiment_status_history.length,
     });
     assert.match(currentPayload.checksum_sha256, /^[0-9a-f]{64}$/);
     assert.equal(currentPayload.checksum_sha256, independentSha256OfTables(currentPayload));
 
-    console.log('  [PASS] 4) CHECK 1 against current ledger:', JSON.stringify(currentPayload));
+    console.log('  [PASS] 4) CHECK 1 against current ledger:', JSON.stringify(currentPayload.counts));
     console.log('ALL EVENTEDGE LEDGER EXPORT TESTS PASSED.');
   } finally {
     if (previousLedgerEnv === undefined) {

@@ -21,6 +21,7 @@ export {
   type SettledEvaluationRow,
   type ExcludedDisputedOrVoidedRow,
   type ExcludedMissingMarketRefRow,
+  type ExcludedSingleStageFallbackRow,
   type AbstainedMarketRow,
   type EventFamilyDenominatorReport,
   type DenominatorTotals,

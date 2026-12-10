@@ -1,9 +1,14 @@
-import path from 'node:path';
-import { getDefaultEventEdgeLedgerDbPath } from '../config/index';
+import { resolveEventEdgeLedgerDbPath } from '../config/index';
+import {
+  fetchEventEdgeDurableExport,
+  type FirestoreDurableStoreAdapter,
+  type GcsDurableStoreAdapter,
+} from './durableExportStore';
 import type { EventEdgeLedgerExportCounts } from './export';
 import {
   getCurrentEventEdgeSchemaVersion,
   importEventEdgeLedger,
+  LedgerImportRollbackError,
   validateEventEdgeLedgerImportPayload,
 } from './import';
 import { initializeEventEdgeLedger } from './migrations';
@@ -26,8 +31,14 @@ export interface RestoreEventEdgeLedgerOnStartupOptions {
   readonly ledgerDbPath?: string;
   /** Optional fetch implementation override for deterministic testing. */
   readonly fetchFn?: typeof fetch;
+  /** Optional Firestore adapter override for deterministic testing. */
+  readonly firestoreAdapter?: FirestoreDurableStoreAdapter;
+  /** Optional Cloud Storage adapter override for deterministic testing. */
+  readonly gcsAdapter?: GcsDurableStoreAdapter;
   /** Optional import implementation override for deterministic testing of restore failures. */
   readonly importFn?: typeof importEventEdgeLedger;
+  /** Explicitly allow applying a snapshot whose forecasts or settlements count is lower than local. */
+  readonly forceOverwrite?: boolean;
   /** Request timeout in milliseconds (defaults to 15000ms). */
   readonly timeoutMs?: number;
   /** Optional logger (defaults to `console.log` / `console.warn` / `console.error`). */
@@ -36,8 +47,22 @@ export interface RestoreEventEdgeLedgerOnStartupOptions {
 
 export type EventEdgeStartupRestoreResult =
   | { readonly status: 'SKIPPED_UNSET' }
-  | { readonly status: 'SKIPPED_LOCAL_NON_EMPTY'; readonly existingExperimentsCount: number }
+  | {
+      readonly status: 'SKIPPED_LOCAL_NON_EMPTY';
+      readonly existingExperimentsCount: number;
+      readonly existingForecastsCount: number;
+      readonly emptyForecastsWarning?: string;
+    }
   | { readonly status: 'SKIPPED_REMOTE_EMPTY'; readonly url: string }
+  | {
+      readonly status: 'REFUSED_ROLLBACK';
+      readonly url: string;
+      readonly reason: string;
+      readonly localForecastsCount: number;
+      readonly snapshotForecastsCount: number;
+      readonly localSettlementsCount: number;
+      readonly snapshotSettlementsCount: number;
+    }
   | {
       readonly status: 'RESTORED';
       readonly url: string;
@@ -60,118 +85,21 @@ const DEFAULT_LOGGER: Required<StartupRestoreLogger> = {
   critical: (msg: string) => console.error(msg),
 };
 
-const MAX_DURABLE_EXPORT_BYTES = 50 * 1024 * 1024; // 50 MB (matches POST /api/eventedge/ledger/import)
-const MAX_REDIRECT_HOPS = 3;
-
-function isPrivateOrLoopbackHost(hostname: string): boolean {
-  const lower = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (
-    lower === 'localhost' ||
-    lower.endsWith('.localhost') ||
-    lower === 'metadata.google.internal' ||
-    lower.endsWith('.internal') ||
-    lower === '0.0.0.0' ||
-    lower === '::1' ||
-    lower === '::' ||
-    lower.startsWith('::ffff:') ||
-    lower.startsWith('fc') ||
-    lower.startsWith('fd') ||
-    lower.startsWith('fe80:')
-  ) {
-    return true;
-  }
-
-  const ipv4Match = lower.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (ipv4Match) {
-    const octets = ipv4Match.slice(1).map((part) => Number(part));
-    if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) {
-      return true;
-    }
-    const [a, b] = octets;
-    if (a === 127) return true; // 127.0.0.0/8 loopback
-    if (a === 10) return true; // 10.0.0.0/8 private
-    if (a === 0) return true; // 0.0.0.0/8
-    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
-    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 private
-    if (a === 192 && b === 168) return true; // 192.168.0.0/16 private
-    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
-  }
-
-  return false;
-}
-
-function validateDurableExportUrl(rawUrl: string): URL {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new Error(`Invalid EVENTEDGE_DURABLE_EXPORT_URL: "${rawUrl}" is not a valid URL.`);
-  }
-  if (parsed.protocol !== 'https:') {
-    throw new Error(
-      `Invalid EVENTEDGE_DURABLE_EXPORT_URL: protocol must be https: (received "${parsed.protocol}").`
-    );
-  }
-  if (isPrivateOrLoopbackHost(parsed.hostname)) {
-    throw new Error(
-      `Blocked EVENTEDGE_DURABLE_EXPORT_URL host "${parsed.hostname}": loopback, private, and link-local addresses are forbidden.`
-    );
-  }
-  return parsed;
-}
-
-async function fetchValidatedDurableExport(
-  initialUrl: URL,
-  fetchImpl: typeof fetch,
-  signal: AbortSignal
-): Promise<Response> {
-  let currentUrl = initialUrl;
-  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
-    const response = await fetchImpl(currentUrl.toString(), {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-      },
-      redirect: 'manual',
-      signal,
-    });
-
-    if (
-      response.status === 301 ||
-      response.status === 302 ||
-      response.status === 303 ||
-      response.status === 307 ||
-      response.status === 308
-    ) {
-      const location = response.headers.get('location');
-      if (!location) {
-        return response;
-      }
-      if (hop === MAX_REDIRECT_HOPS) {
-        throw new Error(`Exceeded maximum redirect hops (${MAX_REDIRECT_HOPS}) fetching durable export.`);
-      }
-      const nextUrl = new URL(location, currentUrl);
-      currentUrl = validateDurableExportUrl(nextUrl.toString());
-      continue;
-    }
-
-    return response;
-  }
-
-  throw new Error('Failed to resolve durable export URL.');
-}
-
 /**
  * Restores the local EventEdge SQLite ledger on server startup from `EVENTEDGE_DURABLE_EXPORT_URL`
- * when the local `experiments` table is empty (e.g. after an ephemeral container restart).
+ * (`firestore://...`, `gs://...`, or `https://...`).
  *
- * Behavior:
+ * Behavior (including Fixes 1.1, 1.2, 1.3, 1.4):
  *  - If `EVENTEDGE_DURABLE_EXPORT_URL` is unset/blank: skips completely (unchanged behavior).
- *  - Runs EventEdge migrations first, then checks local `experiments` row count.
- *  - If local `experiments` is non-empty: does nothing (local ledger wins).
- *  - If local `experiments` is empty: fetches JSON, validates checksum/schema_version/counts
- *    using the exact same validator as `POST /api/eventedge/ledger/import`, and if valid with
- *    >= 1 experiment, loads all four tables atomically in a single transaction.
+ *  - Runs EventEdge migrations first against `resolveEventEdgeLedgerDbPath(...)`.
+ *  - Checks local `experiments`, `probability_forecasts`, AND `settlements` counts:
+ *    - If `experiments > 0` AND `probability_forecasts > 0` (and `forceOverwrite` is not set):
+ *      local ledger wins (`SKIPPED_LOCAL_NON_EMPTY`, 0 fetches).
+ *    - If `experiments > 0` AND `probability_forecasts === 0`: does NOT skip silently; logs
+ *      loudly and checks the durable export to recover missing forecasts if available.
+ *  - Rollback guard: refuses to apply any snapshot whose `counts.forecasts` or `counts.settlements`
+ *    are LOWER than the current local table counts unless explicit `forceOverwrite: true` is set,
+ *    logging a `CRITICAL` line and returning `REFUSED_ROLLBACK`.
  *  - Never throws or crashes the server on fetch/validation failure; logs a clear WARNING instead.
  */
 export async function restoreEventEdgeLedgerOnStartup(
@@ -185,9 +113,8 @@ export async function restoreEventEdgeLedgerOnStartup(
     return { status: 'SKIPPED_UNSET' };
   }
 
-  const resolvedPath = path.resolve(
-    options.ledgerDbPath ?? env.EVENTEDGE_LEDGER_DB ?? getDefaultEventEdgeLedgerDbPath()
-  );
+  const resolvedPath = resolveEventEdgeLedgerDbPath(options.ledgerDbPath, env);
+  const forceOverwrite = options.forceOverwrite === true;
 
   let db: ReturnType<typeof initializeEventEdgeLedger>['db'] | null = null;
   let remoteExperimentIds: string[] = [];
@@ -198,72 +125,49 @@ export async function restoreEventEdgeLedgerOnStartup(
     const initialized = initializeEventEdgeLedger(resolvedPath);
     db = initialized.db;
 
-    const countRow = db
-      .prepare(`SELECT COUNT(*) AS count FROM experiments`)
-      .get() as { count: number } | undefined;
-    const existingExperimentsCount = Number(countRow?.count ?? 0);
+    const existingExperimentsCount = Number(
+      (db.prepare(`SELECT COUNT(*) AS count FROM experiments`).get() as { count: number } | undefined)
+        ?.count ?? 0
+    );
+    const existingForecastsCount = Number(
+      (
+        db
+          .prepare(`SELECT COUNT(*) AS count FROM probability_forecasts`)
+          .get() as { count: number } | undefined
+      )?.count ?? 0
+    );
+    const existingSettlementsCount = Number(
+      (db.prepare(`SELECT COUNT(*) AS count FROM settlements`).get() as { count: number } | undefined)
+        ?.count ?? 0
+    );
 
-    if (existingExperimentsCount > 0) {
+    if (existingExperimentsCount > 0 && existingForecastsCount > 0 && !forceOverwrite) {
       return {
         status: 'SKIPPED_LOCAL_NON_EMPTY',
         existingExperimentsCount,
+        existingForecastsCount,
       };
     }
 
-    const validatedUrl = validateDurableExportUrl(rawUrl);
-    resolvedRemoteUrl = validatedUrl.toString();
-    const fetchImpl = options.fetchFn ?? fetch;
-    const timeoutMs = options.timeoutMs ?? 15_000;
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    let response: Response;
-    try {
-      response = await fetchValidatedDurableExport(validatedUrl, fetchImpl, controller.signal);
-    } finally {
-      clearTimeout(timer);
+    let emptyForecastsWarning: string | undefined;
+    if (existingExperimentsCount > 0 && existingForecastsCount === 0) {
+      emptyForecastsWarning =
+        `CRITICAL [EVENTEDGE_EMPTY_FORECASTS_WITH_EXPERIMENTS]: Local EventEdge ledger has ` +
+        `${existingExperimentsCount} experiment(s) registered but 0 probability_forecasts rows ` +
+        `(settlements=${existingSettlementsCount}). Refusing to skip startup restore silently; checking durable export at ${rawUrl}.`;
+      logger.warn(emptyForecastsWarning);
+      logCritical(emptyForecastsWarning);
     }
 
-    if (!response.ok) {
-      const reason = `HTTP ${response.status} ${response.statusText || ''}`.trim();
-      logger.warn(
-        `[EventEdge Startup Restore WARNING] Failed to fetch durable export from ${resolvedRemoteUrl}: ${reason}. Continuing startup with empty local ledger.`
-      );
-      return { status: 'FAILED', url: resolvedRemoteUrl, reason };
-    }
-
-    const contentLengthHeader = response.headers.get('content-length');
-    if (contentLengthHeader) {
-      const declaredBytes = Number(contentLengthHeader);
-      if (Number.isFinite(declaredBytes) && declaredBytes > MAX_DURABLE_EXPORT_BYTES) {
-        const reason = `Response size (${declaredBytes} bytes) exceeds maximum allowed (${MAX_DURABLE_EXPORT_BYTES} bytes)`;
-        logger.warn(
-          `[EventEdge Startup Restore WARNING] Rejected durable export from ${resolvedRemoteUrl}: ${reason}. Continuing startup with empty local ledger.`
-        );
-        return { status: 'FAILED', url: resolvedRemoteUrl, reason };
-      }
-    }
-
-    let payload: unknown;
-    try {
-      const rawText = await response.text();
-      if (Buffer.byteLength(rawText, 'utf8') > MAX_DURABLE_EXPORT_BYTES) {
-        const reason = `Response body exceeds maximum allowed (${MAX_DURABLE_EXPORT_BYTES} bytes)`;
-        logger.warn(
-          `[EventEdge Startup Restore WARNING] Rejected durable export from ${resolvedRemoteUrl}: ${reason}. Continuing startup with empty local ledger.`
-        );
-        return { status: 'FAILED', url: resolvedRemoteUrl, reason };
-      }
-      payload = JSON.parse(rawText);
-    } catch (parseErr) {
-      const reason = `Invalid JSON response: ${
-        parseErr instanceof Error ? parseErr.message : String(parseErr)
-      }`;
-      logger.warn(
-        `[EventEdge Startup Restore WARNING] Failed to parse durable export from ${resolvedRemoteUrl}: ${reason}. Continuing startup with empty local ledger.`
-      );
-      return { status: 'FAILED', url: resolvedRemoteUrl, reason };
-    }
+    const fetched = await fetchEventEdgeDurableExport(rawUrl, {
+      env,
+      fetchFn: options.fetchFn,
+      firestoreAdapter: options.firestoreAdapter,
+      gcsAdapter: options.gcsAdapter,
+      timeoutMs: options.timeoutMs,
+    });
+    resolvedRemoteUrl = fetched.resolvedUrl;
+    const payload = fetched.payload;
 
     // Record any experiment IDs present in the durable export BEFORE validation/import
     // so that if validation or DB restore fails while local `experiments` remains empty,
@@ -276,6 +180,28 @@ export async function restoreEventEdgeLedgerOnStartup(
       getCurrentEventEdgeSchemaVersion()
     );
 
+    // Fix 1.3 — Rollback guard: refuse to apply snapshot with fewer forecasts or settlements
+    // than the current local table counts unless explicit forceOverwrite is set.
+    const forecastsWouldRollback = validated.counts.forecasts < existingForecastsCount;
+    const settlementsWouldRollback = validated.counts.settlements < existingSettlementsCount;
+    if ((forecastsWouldRollback || settlementsWouldRollback) && !forceOverwrite) {
+      const reason =
+        `Snapshot counts (forecasts=${validated.counts.forecasts}, settlements=${validated.counts.settlements}) ` +
+        `are lower than local counts (forecasts=${existingForecastsCount}, settlements=${existingSettlementsCount}) without force_overwrite.`;
+      logCritical(
+        `CRITICAL [LEDGER_ROLLBACK_REFUSED]: Startup restore from ${resolvedRemoteUrl} refused because ${reason}`
+      );
+      return {
+        status: 'REFUSED_ROLLBACK',
+        url: resolvedRemoteUrl,
+        reason,
+        localForecastsCount: existingForecastsCount,
+        snapshotForecastsCount: validated.counts.forecasts,
+        localSettlementsCount: existingSettlementsCount,
+        snapshotSettlementsCount: validated.counts.settlements,
+      };
+    }
+
     if (validated.experiments.length === 0) {
       logger.warn(
         `[EventEdge Startup Restore WARNING] Durable export at ${resolvedRemoteUrl} contains 0 experiments; skipping restore and continuing startup.`
@@ -283,9 +209,38 @@ export async function restoreEventEdgeLedgerOnStartup(
       return { status: 'SKIPPED_REMOTE_EMPTY', url: resolvedRemoteUrl };
     }
 
-    // Load into all four tables inside a single atomic transaction
+    // If local already has experiment(s) with 0 forecasts AND remote ALSO has 0 forecasts
+    // (and no extra settlements) and forceOverwrite is not set, keep local ledger intact
+    // while preserving the loud empty-forecasts warning logged above.
+    if (
+      existingExperimentsCount > 0 &&
+      existingForecastsCount === 0 &&
+      validated.counts.forecasts === 0 &&
+      validated.counts.settlements <= existingSettlementsCount &&
+      !forceOverwrite
+    ) {
+      logger.warn(
+        `[EventEdge Startup Restore WARNING] Durable export at ${resolvedRemoteUrl} also has 0 forecasts (local experiments=${existingExperimentsCount}, forecasts=0); keeping local ledger untouched.`
+      );
+      return {
+        status: 'SKIPPED_LOCAL_NON_EMPTY',
+        existingExperimentsCount,
+        existingForecastsCount: 0,
+        emptyForecastsWarning,
+      };
+    }
+
+    // Load all 7 exported tables inside a single atomic transaction
     const importImpl = options.importFn ?? importEventEdgeLedger;
-    const imported = importImpl(db, payload);
+    const payloadForImport =
+      existingExperimentsCount > 0 || forceOverwrite
+        ? {
+            ...(payload as Record<string, unknown>),
+            confirm_overwrite: true,
+            force_overwrite: forceOverwrite,
+          }
+        : payload;
+    const imported = importImpl(db, payloadForImport, { logger: { critical: logCritical } });
 
     // Confirm local `experiments` table is now non-empty after restore
     const postRestoreRow = db
@@ -309,6 +264,18 @@ export async function restoreEventEdgeLedgerOnStartup(
       logLine,
     };
   } catch (err: unknown) {
+    if (err instanceof LedgerImportRollbackError) {
+      return {
+        status: 'REFUSED_ROLLBACK',
+        url: resolvedRemoteUrl,
+        reason: err.message,
+        localForecastsCount: err.currentForecastsCount,
+        snapshotForecastsCount: err.snapshotForecastsCount,
+        localSettlementsCount: err.currentSettlementsCount,
+        snapshotSettlementsCount: err.snapshotSettlementsCount,
+      };
+    }
+
     const reason = err instanceof Error ? err.message : String(err);
     logger.warn(
       `[EventEdge Startup Restore WARNING] Could not restore EventEdge ledger from durable export: ${reason}. Continuing startup without crashing.`

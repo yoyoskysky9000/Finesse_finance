@@ -37,6 +37,9 @@ export interface EventEdgeStatusCounts {
   readonly forecasts_by_experiment: Record<string, EventEdgeExperimentForecastStageCounts>;
   readonly contracts: number;
   readonly settlements: number;
+  readonly market_snapshots: number;
+  readonly settlement_rule_versions: number;
+  readonly experiment_status_history: number;
 }
 
 export interface EventEdgeStatusPayload {
@@ -186,6 +189,9 @@ function buildStatusFromExportSnapshot(
       forecasts_by_experiment: forecastsByExperiment,
       contracts: snapshot.counts.contracts,
       settlements: snapshot.counts.settlements,
+      market_snapshots: snapshot.counts.market_snapshots,
+      settlement_rule_versions: snapshot.counts.settlement_rule_versions,
+      experiment_status_history: snapshot.counts.experiment_status_history,
     },
     guard: {
       LEDGER_WIPE_DETECTED: guard.detected,

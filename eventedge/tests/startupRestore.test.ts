@@ -201,6 +201,9 @@ async function runSuite(): Promise<void> {
         forecasts: 1,
         contracts: 1,
         settlements: 1,
+        market_snapshots: 0,
+        settlement_rule_versions: 0,
+        experiment_status_history: 0,
       });
       assert.equal(exported.experiments[0].experiment_id, 'EE-RESTORE-A');
       assert.equal(exported.forecasts[0].forecast_id, 'fc_restore_A');
@@ -292,6 +295,9 @@ async function runSuite(): Promise<void> {
         forecasts: 0,
         contracts: 0,
         settlements: 0,
+        market_snapshots: 0,
+        settlement_rule_versions: 0,
+        experiment_status_history: 0,
       });
       console.log('  [PASS] (d) Fetch and checksum failures logged startup WARNING and continued without crashing');
     }

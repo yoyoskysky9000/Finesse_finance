@@ -156,12 +156,14 @@ import {
 import {
   EventEdgeLiveModeDisabledError,
   createEventEdgeConfig,
-  getDefaultEventEdgeLedgerDbPath,
+  resolveEventEdgeLedgerDbPath,
 } from './eventedge/config/index.ts';
+import { persistEventEdgeDurableExport } from './eventedge/db/durableExportStore.ts';
 import { exportEventEdgeLedgerFromPath } from './eventedge/db/export.ts';
 import {
   importEventEdgeLedgerToPath,
   LedgerImportConflictError,
+  LedgerImportRollbackError,
   LedgerImportValidationError,
 } from './eventedge/db/import.ts';
 import { initializeEventEdgeLedger } from './eventedge/db/migrations.ts';
@@ -254,6 +256,17 @@ app.post(
         });
         return;
       }
+      if (err instanceof LedgerImportRollbackError) {
+        res.status(409).json({
+          error: err.message,
+          code: err.code,
+          current_forecasts_count: err.currentForecastsCount,
+          snapshot_forecasts_count: err.snapshotForecastsCount,
+          current_settlements_count: err.currentSettlementsCount,
+          snapshot_settlements_count: err.snapshotSettlementsCount,
+        });
+        return;
+      }
       if (err instanceof LedgerImportConflictError) {
         res.status(409).json({
           error: err.message,
@@ -333,9 +346,8 @@ const handleEventEdgeCycleRun = async (
         ? rawSettledCash
         : undefined;
 
-    const resolvedLedgerPath = path.resolve(
-      process.env.EVENTEDGE_LEDGER_DB ?? getDefaultEventEdgeLedgerDbPath()
-    );
+    const resolvedLedgerPath = resolveEventEdgeLedgerDbPath();
+    let report: Awaited<ReturnType<typeof runPaperCycle>>;
     const { db } = initializeEventEdgeLedger(resolvedLedgerPath);
     try {
       const normalizedMode = rawMode.toUpperCase();
@@ -346,22 +358,28 @@ const handleEventEdgeCycleRun = async (
             : createEventEdgeConfig({ mode: normalizedMode })
           : undefined;
 
-      const report = await runPaperCycle(db, {
+      report = await runPaperCycle(db, {
         experimentId,
         mode: rawMode,
         asOf,
         settledCash,
         config: cycleConfig,
       });
-
-      res.setHeader('Cache-Control', 'no-store');
-      res.status(200).json({
-        cycle_type: cycleType,
-        report,
-      });
     } finally {
       db.close();
     }
+
+    // Fix 1.1 — Self-updating durable export: export the updated ledger and persist to
+    // EVENTEDGE_DURABLE_EXPORT_URL so startup restore never rolls back to a stale static snapshot.
+    const exportedSnapshot = exportEventEdgeLedgerFromPath(resolvedLedgerPath);
+    const durableExport = await persistEventEdgeDurableExport(exportedSnapshot);
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({
+      cycle_type: cycleType,
+      report,
+      durable_export: durableExport,
+    });
   } catch (err: unknown) {
     if (err instanceof LedgerWipeDetectedError) {
       res.setHeader('Cache-Control', 'no-store');
@@ -418,7 +436,10 @@ app.post('/api/eventedge/cycles/manual', (req, res) => {
 // EventEdge experiment registration handler
 // Refuses with HTTP 503 LEDGER_WIPE_DETECTED while wipe guard is active so a fresh
 // registration can never paper over a wiped ledger.
-const handleEventEdgeExperimentRegister = (req: express.Request, res: express.Response) => {
+const handleEventEdgeExperimentRegister = async (
+  req: express.Request,
+  res: express.Response
+) => {
   try {
     assertLedgerNotWiped('registerExperiment');
 
@@ -427,12 +448,11 @@ const handleEventEdgeExperimentRegister = (req: express.Request, res: express.Re
         ? (req.body as Record<string, unknown>)
         : {};
 
-    const resolvedLedgerPath = path.resolve(
-      process.env.EVENTEDGE_LEDGER_DB ?? getDefaultEventEdgeLedgerDbPath()
-    );
+    const resolvedLedgerPath = resolveEventEdgeLedgerDbPath();
+    let experiment: ReturnType<typeof registerExperiment>;
     const { db } = initializeEventEdgeLedger(resolvedLedgerPath);
     try {
-      const experiment = registerExperiment(db, {
+      experiment = registerExperiment(db, {
         experimentId: String(body.experiment_id ?? body.experimentId ?? ''),
         title: String(body.title ?? ''),
         hypothesis: String(body.hypothesis ?? ''),
@@ -451,15 +471,20 @@ const handleEventEdgeExperimentRegister = (req: express.Request, res: express.Re
             ? String(body.registered_at ?? body.registeredAt)
             : undefined,
       });
-
-      res.setHeader('Cache-Control', 'no-store');
-      res.status(201).json({
-        registered: true,
-        experiment,
-      });
     } finally {
       db.close();
     }
+
+    // Fix 1.1 — Self-updating durable export after experiment registration.
+    const exportedSnapshot = exportEventEdgeLedgerFromPath(resolvedLedgerPath);
+    const durableExport = await persistEventEdgeDurableExport(exportedSnapshot);
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(201).json({
+      registered: true,
+      experiment,
+      durable_export: durableExport,
+    });
   } catch (err: unknown) {
     if (err instanceof LedgerWipeDetectedError) {
       res.setHeader('Cache-Control', 'no-store');
@@ -491,8 +516,12 @@ const handleEventEdgeExperimentRegister = (req: express.Request, res: express.Re
   }
 };
 
-app.post('/api/eventedge/experiments', handleEventEdgeExperimentRegister);
-app.post('/api/eventedge/experiments/register', handleEventEdgeExperimentRegister);
+app.post('/api/eventedge/experiments', (req, res) => {
+  void handleEventEdgeExperimentRegister(req, res);
+});
+app.post('/api/eventedge/experiments/register', (req, res) => {
+  void handleEventEdgeExperimentRegister(req, res);
+});
 
 // Gauss Error Function erf(x) for Black-Scholes N(d2) Binary Probability
 function mathErf(x: number): number {

@@ -11,11 +11,16 @@ import type {
   EventFamilyDenominatorReport,
   ExcludedDisputedOrVoidedRow,
   ExcludedMissingMarketRefRow,
+  ExcludedSingleStageFallbackRow,
   MarketReferenceMethod,
   OutcomeJoinResult,
   ParsedSampleDefinition,
   SettledEvaluationRow,
 } from './types';
+
+function isSingleStageFallbackEnsemble(forecast: ForecastRecord): boolean {
+  return forecast.ensembleMetadata?.singleStageFallback === true;
+}
 
 /**
  * Parses an experiment's registered `sample_definition` and `kill_criteria` text (JSON or structured prose)
@@ -266,16 +271,25 @@ export function assembleExperimentEvaluationSet(
   // 1. Read all forecasts for this experiment through EE-03 persistence
   const allExperimentForecasts = getForecastsForExperiment(db, trimmedExperimentId);
 
-  // Latest p_ensemble record per market for this experiment
+  // Latest p_ensemble record per market for this experiment + exact singleStageFallback row count
   const latestEnsembleByMarket = new Map<string, ForecastRecord>();
   const familyByMarket = new Map<string, string>();
   const eventByMarket = new Map<string, string>();
+  let totalEnsembleForecastCount = 0;
+  let singleStageFallbackForecastCount = 0;
 
   for (const fc of allExperimentForecasts) {
     familyByMarket.set(fc.marketId, fc.eventFamilyId);
     eventByMarket.set(fc.marketId, fc.eventId);
     if (fc.forecastStage === 'p_ensemble') {
-      latestEnsembleByMarket.set(fc.marketId, fc as ForecastRecord);
+      const ensembleRecord = fc as ForecastRecord;
+      latestEnsembleByMarket.set(fc.marketId, ensembleRecord);
+      if (ensembleRecord.status === 'FORECAST') {
+        totalEnsembleForecastCount += 1;
+        if (isSingleStageFallbackEnsemble(ensembleRecord)) {
+          singleStageFallbackForecastCount += 1;
+        }
+      }
     }
   }
 
@@ -367,9 +381,11 @@ export function assembleExperimentEvaluationSet(
       rejectedByAudit: number;
       abstained: number;
       forecasted: number;
+      singleStageFallback: number;
       settled: number;
       settledForecasted: number;
       settledScored: number;
+      excludedSingleStageFallback: number;
       disputed: number;
       voided: number;
     }
@@ -381,9 +397,11 @@ export function assembleExperimentEvaluationSet(
       rejectedByAudit: 0,
       abstained: 0,
       forecasted: 0,
+      singleStageFallback: 0,
       settled: 0,
       settledForecasted: 0,
       settledScored: 0,
+      excludedSingleStageFallback: 0,
       disputed: 0,
       voided: 0,
     });
@@ -392,6 +410,7 @@ export function assembleExperimentEvaluationSet(
   const scoredSamples: SettledEvaluationRow[] = [];
   const disputedOrVoided: ExcludedDisputedOrVoidedRow[] = [];
   const excludedMissingMarketReference: ExcludedMissingMarketRefRow[] = [];
+  const excludedSingleStageFallback: ExcludedSingleStageFallbackRow[] = [];
   const abstainedMarkets: AbstainedMarketRow[] = [];
 
   const sortedMarketIds = [...marketsInExperimentFamilies].sort();
@@ -423,6 +442,9 @@ export function assembleExperimentEvaluationSet(
       );
     } else if (ensemble && ensemble.status === 'FORECAST' && ensemble.probability !== null) {
       counters.forecasted += 1;
+      if (isSingleStageFallbackEnsemble(ensemble)) {
+        counters.singleStageFallback += 1;
+      }
     }
 
     const isDisputed = lifecycleState === 'DISPUTED';
@@ -465,6 +487,28 @@ export function assembleExperimentEvaluationSet(
 
     counters.settledForecasted += 1;
     const outcome: BinaryOutcome = settlement.outcome === 'YES' ? 1 : 0;
+
+    // Fix 2.1 — Dashboard honesty: exclude single-stage passthrough rows (`singleStageFallback: true`
+    // in `ensemble_metadata_json`) from the Brier sample because they are not the registered 50/50 ensemble.
+    if (isSingleStageFallbackEnsemble(ensemble)) {
+      counters.excludedSingleStageFallback += 1;
+      excludedSingleStageFallback.push(
+        Object.freeze({
+          marketId,
+          eventFamilyId: familyId,
+          forecastId: ensemble.forecastId,
+          forecastTimestamp: ensemble.forecastTimestamp,
+          outcome,
+          availableStages: Object.freeze([
+            ...(ensemble.ensembleMetadata?.availableStages ?? []),
+          ]),
+          combinationNote: ensemble.ensembleMetadata?.combinationNote ?? null,
+          reason:
+            'Excluded from Brier sample: p_ensemble row has ensemble_metadata_json.singleStageFallback = true (single-stage passthrough, not the registered 50/50 ensemble).',
+        })
+      );
+      continue;
+    }
 
     // Join timestamp-matched market reference snapshot (closest <= forecast_timestamp)
     const marketRef = findTimestampMatchedMarketReference(
@@ -525,9 +569,11 @@ export function assembleExperimentEvaluationSet(
       rejectedByAudit: c.rejectedByAudit,
       abstained: c.abstained,
       forecasted: c.forecasted,
+      singleStageFallback: c.singleStageFallback,
       settled: c.settled,
       settledForecasted: c.settledForecasted,
       settledScored: c.settledScored,
+      excludedSingleStageFallback: c.excludedSingleStageFallback,
       disputed: c.disputed,
       voided: c.voided,
       coverage: c.discovered > 0 ? c.forecasted / c.discovered : 0,
@@ -540,9 +586,12 @@ export function assembleExperimentEvaluationSet(
       rejectedByAudit: acc.rejectedByAudit + row.rejectedByAudit,
       abstained: acc.abstained + row.abstained,
       forecasted: acc.forecasted + row.forecasted,
+      singleStageFallback: acc.singleStageFallback + row.singleStageFallback,
       settled: acc.settled + row.settled,
       settledForecasted: acc.settledForecasted + row.settledForecasted,
       settledScored: acc.settledScored + row.settledScored,
+      excludedSingleStageFallback:
+        acc.excludedSingleStageFallback + row.excludedSingleStageFallback,
       disputed: acc.disputed + row.disputed,
       voided: acc.voided + row.voided,
     }),
@@ -551,9 +600,11 @@ export function assembleExperimentEvaluationSet(
       rejectedByAudit: 0,
       abstained: 0,
       forecasted: 0,
+      singleStageFallback: 0,
       settled: 0,
       settledForecasted: 0,
       settledScored: 0,
+      excludedSingleStageFallback: 0,
       disputed: 0,
       voided: 0,
     }
@@ -571,6 +622,9 @@ export function assembleExperimentEvaluationSet(
     scoredSamples: Object.freeze(scoredSamples),
     disputedOrVoided: Object.freeze(disputedOrVoided),
     excludedMissingMarketReference: Object.freeze(excludedMissingMarketReference),
+    excludedSingleStageFallback: Object.freeze(excludedSingleStageFallback),
+    singleStageFallbackForecastCount,
+    totalEnsembleForecastCount,
     abstainedMarkets: Object.freeze(abstainedMarkets),
     denominatorByFamily: Object.freeze(denominatorByFamily),
     denominatorTotals,

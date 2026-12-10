@@ -1,8 +1,16 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { getDefaultEventEdgeLedgerDbPath } from '../config/index';
+import { resolveEventEdgeLedgerDbPath } from '../config/index';
+
+/**
+ * Current EventEdge ledger export format schema_version.
+ *
+ * Bumped from 8 (legacy 4-table export: experiments, forecasts, contracts, settlements)
+ * to 9 to cover full ledger state including `market_snapshots`,
+ * `settlement_rule_versions`, and `experiment_status_history`.
+ */
+export const EVENTEDGE_LEDGER_EXPORT_SCHEMA_VERSION = 9 as const;
 
 export type EventEdgeLedgerExportRow = Readonly<Record<string, unknown>>;
 
@@ -11,6 +19,9 @@ export interface EventEdgeLedgerExportTables {
   readonly forecasts: readonly EventEdgeLedgerExportRow[];
   readonly contracts: readonly EventEdgeLedgerExportRow[];
   readonly settlements: readonly EventEdgeLedgerExportRow[];
+  readonly market_snapshots: readonly EventEdgeLedgerExportRow[];
+  readonly settlement_rule_versions: readonly EventEdgeLedgerExportRow[];
+  readonly experiment_status_history: readonly EventEdgeLedgerExportRow[];
 }
 
 export interface EventEdgeLedgerExportCounts {
@@ -18,6 +29,9 @@ export interface EventEdgeLedgerExportCounts {
   readonly forecasts: number;
   readonly contracts: number;
   readonly settlements: number;
+  readonly market_snapshots: number;
+  readonly settlement_rule_versions: number;
+  readonly experiment_status_history: number;
 }
 
 export interface EventEdgeLedgerExportPayload {
@@ -27,6 +41,9 @@ export interface EventEdgeLedgerExportPayload {
   readonly forecasts: readonly EventEdgeLedgerExportRow[];
   readonly contracts: readonly EventEdgeLedgerExportRow[];
   readonly settlements: readonly EventEdgeLedgerExportRow[];
+  readonly market_snapshots: readonly EventEdgeLedgerExportRow[];
+  readonly settlement_rule_versions: readonly EventEdgeLedgerExportRow[];
+  readonly experiment_status_history: readonly EventEdgeLedgerExportRow[];
   readonly counts: EventEdgeLedgerExportCounts;
   readonly checksum_sha256: string;
 }
@@ -65,15 +82,18 @@ export function canonicalJsonStringify(value: unknown): string {
 
 /**
  * Computes the SHA-256 hex digest over the canonical JSON serialization
- * (sorted keys, no whitespace) of the four exported table arrays only.
+ * (sorted keys, no whitespace) of the seven exported table arrays only.
  */
 export function computeEventEdgeLedgerExportChecksum(
   tables: EventEdgeLedgerExportTables
 ): string {
   const canonicalPayload = canonicalJsonStringify({
     contracts: tables.contracts,
+    experiment_status_history: tables.experiment_status_history,
     experiments: tables.experiments,
     forecasts: tables.forecasts,
+    market_snapshots: tables.market_snapshots,
+    settlement_rule_versions: tables.settlement_rule_versions,
     settlements: tables.settlements,
   });
   return crypto.createHash('sha256').update(canonicalPayload, 'utf8').digest('hex');
@@ -89,6 +109,9 @@ function buildEmptyExportPayload(exportedAt: string): EventEdgeLedgerExportPaylo
     forecasts: [],
     contracts: [],
     settlements: [],
+    market_snapshots: [],
+    settlement_rule_versions: [],
+    experiment_status_history: [],
   };
   return {
     schema_version: 0,
@@ -97,11 +120,17 @@ function buildEmptyExportPayload(exportedAt: string): EventEdgeLedgerExportPaylo
     forecasts: tables.forecasts,
     contracts: tables.contracts,
     settlements: tables.settlements,
+    market_snapshots: tables.market_snapshots,
+    settlement_rule_versions: tables.settlement_rule_versions,
+    experiment_status_history: tables.experiment_status_history,
     counts: {
       experiments: 0,
       forecasts: 0,
       contracts: 0,
       settlements: 0,
+      market_snapshots: 0,
+      settlement_rule_versions: 0,
+      experiment_status_history: 0,
     },
     checksum_sha256: computeEventEdgeLedgerExportChecksum(tables),
   };
@@ -110,9 +139,10 @@ function buildEmptyExportPayload(exportedAt: string): EventEdgeLedgerExportPaylo
 /**
  * Exports a consistent read-only snapshot of the EventEdge ledger from an open SQLite handle.
  *
- * All four tables (`experiments`, `probability_forecasts`, `contract_lifecycle_history`,
- * `settlements`) and `schema_migrations` are read inside a single SQLite read transaction so
- * concurrent cycles cannot produce a torn export. Missing tables export as empty arrays.
+ * All seven exported tables (`experiments`, `probability_forecasts`, `contract_lifecycle_history`,
+ * `settlements`, `market_snapshots`, `settlement_rule_versions`, `experiment_status_history`)
+ * and `schema_migrations` are read inside a single SQLite read transaction so concurrent cycles
+ * cannot produce a torn export. Missing tables export as empty arrays.
  */
 export function exportEventEdgeLedger(
   db: DatabaseSync,
@@ -130,16 +160,19 @@ export function exportEventEdgeLedger(
       .all() as unknown as Array<{ name: string }>;
     const existingTables = new Set(tableRows.map((row) => row.name));
 
-    let schemaVersion = 0;
+    let dbMigrationVersion = 0;
     if (existingTables.has('schema_migrations')) {
       const versionRow = db
         .prepare(`SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations`)
         .get() as { version: number | null } | undefined;
-      schemaVersion =
+      dbMigrationVersion =
         typeof versionRow?.version === 'number' && Number.isFinite(versionRow.version)
           ? Math.trunc(versionRow.version)
           : 0;
     }
+
+    const schemaVersion =
+      dbMigrationVersion > 0 ? EVENTEDGE_LEDGER_EXPORT_SCHEMA_VERSION : 0;
 
     const experiments = existingTables.has('experiments')
       ? normalizeRows(db.prepare(`SELECT * FROM experiments ORDER BY rowid ASC`).all())
@@ -159,6 +192,22 @@ export function exportEventEdgeLedger(
       ? normalizeRows(db.prepare(`SELECT * FROM settlements ORDER BY rowid ASC`).all())
       : [];
 
+    const marketSnapshots = existingTables.has('market_snapshots')
+      ? normalizeRows(db.prepare(`SELECT * FROM market_snapshots ORDER BY rowid ASC`).all())
+      : [];
+
+    const settlementRuleVersions = existingTables.has('settlement_rule_versions')
+      ? normalizeRows(
+          db.prepare(`SELECT * FROM settlement_rule_versions ORDER BY rowid ASC`).all()
+        )
+      : [];
+
+    const experimentStatusHistory = existingTables.has('experiment_status_history')
+      ? normalizeRows(
+          db.prepare(`SELECT * FROM experiment_status_history ORDER BY rowid ASC`).all()
+        )
+      : [];
+
     db.exec('COMMIT');
     inTransaction = false;
 
@@ -167,6 +216,9 @@ export function exportEventEdgeLedger(
       forecasts,
       contracts,
       settlements,
+      market_snapshots: marketSnapshots,
+      settlement_rule_versions: settlementRuleVersions,
+      experiment_status_history: experimentStatusHistory,
     };
 
     return {
@@ -176,11 +228,17 @@ export function exportEventEdgeLedger(
       forecasts,
       contracts,
       settlements,
+      market_snapshots: marketSnapshots,
+      settlement_rule_versions: settlementRuleVersions,
+      experiment_status_history: experimentStatusHistory,
       counts: {
         experiments: experiments.length,
         forecasts: forecasts.length,
         contracts: contracts.length,
         settlements: settlements.length,
+        market_snapshots: marketSnapshots.length,
+        settlement_rule_versions: settlementRuleVersions.length,
+        experiment_status_history: experimentStatusHistory.length,
       },
       checksum_sha256: computeEventEdgeLedgerExportChecksum(tables),
     };
@@ -206,11 +264,9 @@ export function exportEventEdgeLedgerFromPath(
   options: ExportEventEdgeLedgerOptions = {}
 ): EventEdgeLedgerExportPayload {
   const exportedAt = options.exportedAt ?? new Date().toISOString();
-  const resolvedPath = path.resolve(
-    ledgerDbPath ?? process.env.EVENTEDGE_LEDGER_DB ?? getDefaultEventEdgeLedgerDbPath()
-  );
+  const resolvedPath = resolveEventEdgeLedgerDbPath(ledgerDbPath);
 
-  if (!fs.existsSync(resolvedPath)) {
+  if (resolvedPath !== ':memory:' && !fs.existsSync(resolvedPath)) {
     return buildEmptyExportPayload(exportedAt);
   }
 

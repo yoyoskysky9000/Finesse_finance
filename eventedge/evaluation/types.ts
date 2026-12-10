@@ -119,6 +119,17 @@ export interface ExcludedMissingMarketRefRow {
   readonly reason: string;
 }
 
+export interface ExcludedSingleStageFallbackRow {
+  readonly marketId: string;
+  readonly eventFamilyId: string;
+  readonly forecastId: string;
+  readonly forecastTimestamp: string;
+  readonly outcome: BinaryOutcome;
+  readonly availableStages: readonly string[];
+  readonly combinationNote: string | null;
+  readonly reason: string;
+}
+
 export interface AbstainedMarketRow {
   readonly marketId: string;
   readonly eventFamilyId: string;
@@ -134,9 +145,11 @@ export interface EventFamilyDenominatorReport {
   readonly rejectedByAudit: number;
   readonly abstained: number;
   readonly forecasted: number;
+  readonly singleStageFallback: number;
   readonly settled: number;
   readonly settledForecasted: number;
   readonly settledScored: number;
+  readonly excludedSingleStageFallback: number;
   readonly disputed: number;
   readonly voided: number;
   /** forecasted / discovered (0 when discovered === 0). */
@@ -148,9 +161,11 @@ export interface DenominatorTotals {
   readonly rejectedByAudit: number;
   readonly abstained: number;
   readonly forecasted: number;
+  readonly singleStageFallback: number;
   readonly settled: number;
   readonly settledForecasted: number;
   readonly settledScored: number;
+  readonly excludedSingleStageFallback: number;
   readonly disputed: number;
   readonly voided: number;
   /** forecasted / discovered (0 when discovered === 0). */
@@ -164,6 +179,9 @@ export interface OutcomeJoinResult {
   readonly scoredSamples: readonly SettledEvaluationRow[];
   readonly disputedOrVoided: readonly ExcludedDisputedOrVoidedRow[];
   readonly excludedMissingMarketReference: readonly ExcludedMissingMarketRefRow[];
+  readonly excludedSingleStageFallback: readonly ExcludedSingleStageFallbackRow[];
+  readonly singleStageFallbackForecastCount: number;
+  readonly totalEnsembleForecastCount: number;
   readonly abstainedMarkets: readonly AbstainedMarketRow[];
   readonly denominatorByFamily: readonly EventFamilyDenominatorReport[];
   readonly denominatorTotals: DenominatorTotals;
@@ -262,6 +280,8 @@ export interface KillGateEvaluation {
   readonly requiredMinSettledSample: number;
   readonly observedSettledForecastedSample: number;
   readonly observedSettledScoredSample: number;
+  readonly singleStageFallbackForecastCount: number;
+  readonly excludedSingleStageFallbackCount: number;
   readonly modelForwardBrier: number | null;
   readonly modelForwardRawBrier: number | null;
   readonly marketForwardBrier: number | null;
@@ -278,6 +298,9 @@ export interface ExperimentEvaluationReport {
   readonly coverage: number;
   readonly disputedOrVoided: readonly ExcludedDisputedOrVoidedRow[];
   readonly excludedMissingMarketReference: readonly ExcludedMissingMarketRefRow[];
+  readonly excludedSingleStageFallback: readonly ExcludedSingleStageFallbackRow[];
+  readonly singleStageFallbackForecastCount: number;
+  readonly totalEnsembleForecastCount: number;
   readonly abstainedMarkets: readonly AbstainedMarketRow[];
   readonly pooledScoring: PairedScoringSummary;
   readonly scoringByFamily: readonly EventFamilyScoringSummary[];

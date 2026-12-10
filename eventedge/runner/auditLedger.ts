@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { getDefaultEventEdgeLedgerDbPath } from '../config/index';
+import { resolveEventEdgeLedgerDbPath } from '../config/index';
 
 type SafeQueryResult<T> = { ok: true; rows: T[] } | { ok: false; label: string; error: string };
 
@@ -35,9 +35,7 @@ function unwrapQuery<T>(result: SafeQueryResult<T>): T[] | { error: string } {
 export function auditEventEdgeLedgerReadOnly(
   explicitPath?: string
 ): { ledgerPath: string; sizeBytes: number | null; migrationCount: number | null } {
-  const ledgerPath = path.resolve(
-    explicitPath ?? process.env.EVENTEDGE_LEDGER_DB ?? getDefaultEventEdgeLedgerDbPath()
-  );
+  const ledgerPath = resolveEventEdgeLedgerDbPath(explicitPath);
 
   if (!fs.existsSync(ledgerPath)) {
     const missingOutput = {

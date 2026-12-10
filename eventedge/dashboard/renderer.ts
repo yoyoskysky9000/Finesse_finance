@@ -203,6 +203,11 @@ function renderResearchQualityHtml(dashboard: EventEdgeDashboard): string {
           .join('')}</ul>`
       : '';
 
+  const fallbackNoteHtml =
+    rq.singleStageFallbackForecastCount > 0 || rq.excludedSingleStageFallbackCount > 0
+      ? `<p class="note"><strong>Ensemble Honesty:</strong> ${formatInteger(rq.singleStageFallbackForecastCount)} of ${formatInteger(rq.totalEnsembleForecastCount)} <code>p_ensemble</code> forecast(s) had <code>singleStageFallback: true</code>; ${formatInteger(rq.excludedSingleStageFallbackCount)} settled single-stage passthrough row(s) excluded from the 50/50 ensemble Brier sample.</p>`
+      : '';
+
   let scoresBlock: string;
   if (!rq.hasSettledScores) {
     scoresBlock = `
@@ -213,10 +218,13 @@ function renderResearchQualityHtml(dashboard: EventEdgeDashboard): string {
         ${renderKpi('Rejected by Audit', formatInteger(denom.rejectedByAudit))}
         ${renderKpi('Abstained', formatInteger(denom.abstained))}
         ${renderKpi('Forecasted', formatInteger(denom.forecasted))}
+        ${renderKpi('Single-Stage Fallbacks', formatInteger(rq.singleStageFallbackForecastCount))}
+        ${renderKpi('Excluded Passthroughs', formatInteger(rq.excludedSingleStageFallbackCount))}
         ${renderKpi('Settled', formatInteger(denom.settled))}
         ${renderKpi('Settled Scored', formatInteger(denom.settledScored))}
         ${renderKpi('Coverage', formatPercent(rq.coverage))}
       </div>
+      ${fallbackNoteHtml}
     `;
   } else {
     const ci = rq.clusterBootstrapBrierDiff;
@@ -278,6 +286,8 @@ function renderResearchQualityHtml(dashboard: EventEdgeDashboard): string {
       <div class="kpi-grid">
         ${renderKpi('Gate Verdict', rq.verdict)}
         ${renderKpi('Identical Settled N', formatInteger(rq.sampleSize))}
+        ${renderKpi('Single-Stage Fallbacks', formatInteger(rq.singleStageFallbackForecastCount))}
+        ${renderKpi('Excluded Passthroughs', formatInteger(rq.excludedSingleStageFallbackCount))}
         ${renderKpi('Model Brier', formatScore(rq.modelBrier))}
         ${renderKpi('Market Brier', formatScore(rq.marketBrier))}
         ${renderKpi('Brier Diff (Model - Mkt)', formatSignedScore(rq.brierDiff))}
@@ -286,6 +296,7 @@ function renderResearchQualityHtml(dashboard: EventEdgeDashboard): string {
         ${renderKpi('Clustered 95% CI', ciText)}
         ${renderKpi('Coverage', formatPercent(rq.coverage))}
       </div>
+      ${fallbackNoteHtml}
       ${familyTable}
       ${calibrationBlock}
     `;

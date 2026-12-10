@@ -31,6 +31,7 @@ import {
   transitionContractLifecycle,
   transitionExperimentStatus,
   type ApprovedContractInput,
+  type BaseRateEstimator,
   type BinaryOutcome,
   type CalibrationPoint,
   type CalibrationProvenanceMetadata,
@@ -167,6 +168,31 @@ function persistDirectQuantEnsemble(params: {
   forecastTimestamp: string;
   tempDir: string;
 }): ReturnType<typeof evaluatePriceBlindForecast> {
+  const baseRateEstimator: BaseRateEstimator = {
+    id: 'ee04-fixture-baserate',
+    version: 'ee04-fixture-baserate-v1',
+    estimate: () => {
+      if (params.probability === null) {
+        return {
+          abstained: true,
+          abstentionReasons: [
+            { code: 'ESTIMATOR_ABSTAINED', detail: 'Fixture explicit abstention.' },
+          ],
+        };
+      }
+      const p = params.probability;
+      return {
+        probability: p,
+        uncertaintyInterval: {
+          lower: Math.max(0, p - 0.05),
+          upper: Math.min(1, p + 0.05),
+          method: 'ee04-fixture-ci',
+          confidenceLevel: 0.95,
+        },
+      };
+    },
+  };
+
   const quantEstimator: QuantitativeEstimator = {
     id: 'ee04-fixture-quant',
     version: 'ee04-fixture-quant-v1',
@@ -192,8 +218,15 @@ function persistDirectQuantEnsemble(params: {
       capturedAt: params.forecastTimestamp,
       features: { signal: 1 },
     },
-    referenceClass: null,
-    baseRateEstimator: null,
+    referenceClass: {
+      definition: `Fixture reference class for ${params.eventId}`,
+      inclusionCriteria: 'EE-04 deterministic test fixture',
+      sampleCount: 50,
+      positiveCount: 25,
+      timeWindow: '2020-2026',
+      source: 'ee04-fixture',
+    },
+    baseRateEstimator,
     quantEstimator,
     forecastTimestamp: params.forecastTimestamp,
     repoRootDir: params.tempDir,

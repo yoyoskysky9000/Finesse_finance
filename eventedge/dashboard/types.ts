@@ -7,6 +7,7 @@ import type {
   EvaluateExperimentOptions,
   EventFamilyDenominatorReport,
   EventFamilyScoringSummary,
+  ExcludedSingleStageFallbackRow,
   GateVerdict,
   KillGateEvaluation,
 } from '../evaluation/types';
@@ -75,6 +76,10 @@ export interface DashboardResearchQualitySection {
   readonly verdictReasons: readonly string[];
   readonly hasSettledScores: boolean;
   readonly sampleSize: number;
+  readonly singleStageFallbackForecastCount: number;
+  readonly totalEnsembleForecastCount: number;
+  readonly excludedSingleStageFallbackCount: number;
+  readonly excludedSingleStageFallback: readonly ExcludedSingleStageFallbackRow[];
   readonly modelBrier: number | null;
   readonly marketBrier: number | null;
   readonly brierDiff: number | null;

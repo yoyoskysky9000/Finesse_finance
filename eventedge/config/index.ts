@@ -175,8 +175,39 @@ export const EVENTEDGE_DEFAULT_SHADOW_CONFIG: Readonly<EventEdgeShadowConfig> = 
   feeScheduleVersion: 'kalshi-taker-v1',
 });
 
+/**
+ * Fallback local SQLite path for the EventEdge ledger (`./.eventedge_ledger.sqlite`).
+ *
+ * IMPORTANT: In containerized or ephemeral deployments, the working directory is wiped on restart.
+ * Production deployments MUST set the `EVENTEDGE_LEDGER_DB` environment variable to a path on
+ * persistent storage (e.g. a mounted persistent volume such as `/var/data/eventedge/ledger.sqlite`).
+ * This default is kept strictly as a fallback when `EVENTEDGE_LEDGER_DB` is unset or blank.
+ */
 export function getDefaultEventEdgeLedgerDbPath(): string {
   return path.resolve(process.cwd(), '.eventedge_ledger.sqlite');
+}
+
+/**
+ * Resolves the EventEdge SQLite ledger DB path with precedence:
+ *   1. Explicit `explicitPath` argument (if non-empty)
+ *   2. `env.EVENTEDGE_LEDGER_DB` environment variable (MUST point at persistent storage in production)
+ *   3. `getDefaultEventEdgeLedgerDbPath()` fallback (`./.eventedge_ledger.sqlite`)
+ *
+ * Preserves `:memory:` verbatim for in-memory test handles; resolves filesystem paths with `path.resolve`.
+ */
+export function resolveEventEdgeLedgerDbPath(
+  explicitPath?: string,
+  env: Record<string, string | undefined> = process.env
+): string {
+  const trimmedExplicit = typeof explicitPath === 'string' ? explicitPath.trim() : '';
+  if (trimmedExplicit.length > 0) {
+    return trimmedExplicit === ':memory:' ? ':memory:' : path.resolve(trimmedExplicit);
+  }
+  const trimmedEnv = typeof env.EVENTEDGE_LEDGER_DB === 'string' ? env.EVENTEDGE_LEDGER_DB.trim() : '';
+  if (trimmedEnv.length > 0) {
+    return trimmedEnv === ':memory:' ? ':memory:' : path.resolve(trimmedEnv);
+  }
+  return getDefaultEventEdgeLedgerDbPath();
 }
 
 function canonicalConfigStringify(value: unknown): string {
@@ -569,10 +600,7 @@ export function createEventEdgeConfig(
     feeScheduleVersion,
   });
 
-  const rawDbPath =
-    input.ledgerDbPath ?? env.EVENTEDGE_LEDGER_DB ?? getDefaultEventEdgeLedgerDbPath();
-  const ledgerDbPath =
-    rawDbPath === ':memory:' ? ':memory:' : path.resolve(rawDbPath);
+  const ledgerDbPath = resolveEventEdgeLedgerDbPath(input.ledgerDbPath, env);
 
   return Object.freeze({
     mode,

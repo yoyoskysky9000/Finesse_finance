@@ -13,6 +13,7 @@ export {
   computeEventEdgeConfigHash,
   createEventEdgeConfig,
   getDefaultEventEdgeLedgerDbPath,
+  resolveEventEdgeLedgerDbPath,
   loadEventEdgeConfigFromFile,
   type EventEdgeMode,
   type EventEdgeAllowedMode,
@@ -43,6 +44,7 @@ export {
 } from './db/migrations';
 
 export {
+  EVENTEDGE_LEDGER_EXPORT_SCHEMA_VERSION,
   canonicalJsonStringify,
   computeEventEdgeLedgerExportChecksum,
   exportEventEdgeLedger,
@@ -57,14 +59,35 @@ export {
 export {
   LedgerImportValidationError,
   LedgerImportConflictError,
+  LedgerImportRollbackError,
+  getCurrentEventEdgeDbMigrationVersion,
   getCurrentEventEdgeSchemaVersion,
   validateEventEdgeLedgerImportPayload,
   importEventEdgeLedger,
   importEventEdgeLedgerToPath,
   type LedgerImportValidationErrorCode,
+  type LedgerImportRollbackDetails,
+  type ImportEventEdgeLedgerLogger,
+  type ImportEventEdgeLedgerOptions,
   type ValidatedEventEdgeLedgerImportPayload,
   type EventEdgeLedgerImportResult,
 } from './db/import';
+
+export {
+  MAX_DURABLE_EXPORT_BYTES,
+  isPrivateOrLoopbackHost,
+  validateDurableExportUrl,
+  parseDurableExportTarget,
+  fetchEventEdgeDurableExport,
+  persistEventEdgeDurableExport,
+  type DurableExportTarget,
+  type DurableExportLogger,
+  type FirestoreDurableStoreAdapter,
+  type GcsDurableStoreAdapter,
+  type PersistEventEdgeDurableExportOptions,
+  type FetchEventEdgeDurableExportOptions,
+  type PersistEventEdgeDurableExportResult,
+} from './db/durableExportStore';
 
 export {
   restoreEventEdgeLedgerOnStartup,
@@ -354,6 +377,7 @@ export {
   type SettledEvaluationRow,
   type ExcludedDisputedOrVoidedRow,
   type ExcludedMissingMarketRefRow,
+  type ExcludedSingleStageFallbackRow,
   type AbstainedMarketRow,
   type EventFamilyDenominatorReport,
   type DenominatorTotals,

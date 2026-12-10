@@ -186,6 +186,17 @@ export function evaluateExperiment(
     }
   }
 
+  if (
+    joined.singleStageFallbackForecastCount > 0 ||
+    joined.excludedSingleStageFallback.length > 0
+  ) {
+    reasons.push(
+      `Single-stage passthrough rows (ensemble_metadata_json.singleStageFallback=true): ` +
+        `${joined.singleStageFallbackForecastCount} of ${joined.totalEnsembleForecastCount} p_ensemble forecast(s); ` +
+        `${joined.excludedSingleStageFallback.length} settled passthrough row(s) excluded from the 50/50 ensemble Brier sample.`
+    );
+  }
+
   const gate: KillGateEvaluation = Object.freeze({
     verdict,
     reasons: Object.freeze(reasons),
@@ -194,6 +205,8 @@ export function evaluateExperiment(
     requiredMinSettledSample,
     observedSettledForecastedSample,
     observedSettledScoredSample,
+    singleStageFallbackForecastCount: joined.singleStageFallbackForecastCount,
+    excludedSingleStageFallbackCount: joined.excludedSingleStageFallback.length,
     modelForwardBrier,
     modelForwardRawBrier,
     marketForwardBrier,
@@ -210,6 +223,9 @@ export function evaluateExperiment(
     coverage: joined.denominatorTotals.coverage,
     disputedOrVoided: joined.disputedOrVoided,
     excludedMissingMarketReference: joined.excludedMissingMarketReference,
+    excludedSingleStageFallback: joined.excludedSingleStageFallback,
+    singleStageFallbackForecastCount: joined.singleStageFallbackForecastCount,
+    totalEnsembleForecastCount: joined.totalEnsembleForecastCount,
     abstainedMarkets: joined.abstainedMarkets,
     pooledScoring,
     scoringByFamily,
