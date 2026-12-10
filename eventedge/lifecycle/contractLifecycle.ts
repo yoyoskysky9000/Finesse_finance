@@ -56,6 +56,20 @@ export const FORECAST_ELIGIBLE_LIFECYCLE_STATES: ReadonlySet<ContractLifecycleSt
 
 export const RULES_REVISED_REASON = 'RULES_REVISED' as const;
 
+export const SETTLEMENT_STALE_REASON = 'SETTLEMENT_STALE' as const;
+
+/**
+ * Default settlement grace window added after a contract's expected settlement / expiration / close time
+ * before flagging a contract still in `SETTLEMENT_PENDING` as `SETTLEMENT_STALE` (flag only, no state change).
+ *
+ * Choice documentation: no pre-existing settlement grace window constant exists in the codebase;
+ * 48 hours accommodates standard Kalshi post-close verification/dispute turnaround while catching
+ * genuinely stalled markets within two daily cycles.
+ */
+export const DEFAULT_SETTLEMENT_STALE_GRACE_HOURS = 48 as const;
+export const DEFAULT_SETTLEMENT_STALE_GRACE_MS =
+  DEFAULT_SETTLEMENT_STALE_GRACE_HOURS * 60 * 60 * 1000;
+
 export class ContractLifecycleNotFoundError extends Error {
   public readonly code = 'EVENTEDGE_CONTRACT_LIFECYCLE_NOT_FOUND' as const;
   public readonly marketId: string;
@@ -414,6 +428,141 @@ export function conditionalTransitionActiveToSettlementPending(
     });
     db.exec('COMMIT');
     return record;
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Ignore rollback error
+    }
+    throw err;
+  }
+}
+
+export interface FlagContractSettlementStaleInput {
+  readonly marketId: string;
+  readonly actor: string;
+  readonly ruleVersionId?: string | null;
+  readonly flaggedAt?: string;
+}
+
+export interface FlagContractSettlementStaleResult {
+  readonly flagged: boolean;
+  readonly alreadyFlagged: boolean;
+  readonly record: ContractLifecycleHistoryRecord;
+}
+
+/**
+ * Returns true if the contract is currently in `SETTLEMENT_PENDING` and has already been flagged
+ * `SETTLEMENT_STALE` in `contract_lifecycle_history` during its current `SETTLEMENT_PENDING` stay.
+ */
+export function isContractFlaggedSettlementStale(db: DatabaseSync, marketId: string): boolean {
+  const history = getContractLifecycleHistory(db, marketId);
+  if (history.length === 0) return false;
+  const latest = history[history.length - 1];
+  if (latest.toState !== 'SETTLEMENT_PENDING') return false;
+
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const row = history[i];
+    if (row.toState !== 'SETTLEMENT_PENDING') {
+      break;
+    }
+    if (row.reason === SETTLEMENT_STALE_REASON) {
+      return true;
+    }
+    if (row.fromState !== 'SETTLEMENT_PENDING') {
+      break;
+    }
+  }
+  return false;
+}
+
+/**
+ * Appends a flag-only `SETTLEMENT_STALE` entry to `contract_lifecycle_history` for a contract
+ * currently in `SETTLEMENT_PENDING` beyond its expected settlement window.
+ *
+ * - Flag only, NO state change: records `from_state = 'SETTLEMENT_PENDING'`, `to_state = 'SETTLEMENT_PENDING'`,
+ *   `reason = 'SETTLEMENT_STALE'` so `getContractLifecycleState(db, marketId)` remains `'SETTLEMENT_PENDING'`.
+ * - Strictly idempotent: if already flagged during the current `SETTLEMENT_PENDING` stay, returns the
+ *   existing flag row without inserting duplicates.
+ * - Returns `null` without mutating history if the contract is not currently in `SETTLEMENT_PENDING`.
+ */
+export function flagContractSettlementStale(
+  db: DatabaseSync,
+  input: FlagContractSettlementStaleInput
+): FlagContractSettlementStaleResult | null {
+  const marketId = input.marketId.trim();
+  const actor = input.actor.trim();
+  const ruleVersionId = input.ruleVersionId?.trim() || null;
+  const flaggedAt = input.flaggedAt?.trim() || new Date().toISOString();
+
+  if (!marketId || !actor) {
+    throw new Error('flagContractSettlementStale requires non-empty marketId and actor.');
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const latest = getLatestLifecycleRow(db, marketId);
+    if (!latest || latest.to_state !== 'SETTLEMENT_PENDING') {
+      db.exec('COMMIT');
+      return null;
+    }
+
+    // Check if already flagged during this SETTLEMENT_PENDING stay
+    const rows = db
+      .prepare(
+        `SELECT
+          transition_id, market_id, from_state, to_state,
+          reason, actor, rule_version_id, transitioned_at, created_at
+        FROM contract_lifecycle_history
+        WHERE market_id = ?
+        ORDER BY rowid DESC`
+      )
+      .all(marketId) as unknown as RawLifecycleHistoryRow[];
+
+    for (const row of rows) {
+      if (row.to_state !== 'SETTLEMENT_PENDING') break;
+      if (row.reason === SETTLEMENT_STALE_REASON) {
+        db.exec('COMMIT');
+        return Object.freeze({
+          flagged: false,
+          alreadyFlagged: true,
+          record: mapRawLifecycleRow(row),
+        });
+      }
+      if (row.from_state !== 'SETTLEMENT_PENDING') break;
+    }
+
+    const transitionId = `lch_stale_${crypto.randomUUID()}`;
+    db.prepare(
+      `INSERT INTO contract_lifecycle_history (
+        transition_id, market_id, from_state, to_state,
+        reason, actor, rule_version_id, transitioned_at
+      ) VALUES (?, ?, 'SETTLEMENT_PENDING', 'SETTLEMENT_PENDING', ?, ?, ?, ?)`
+    ).run(
+      transitionId,
+      marketId,
+      SETTLEMENT_STALE_REASON,
+      actor,
+      ruleVersionId ?? latest.rule_version_id,
+      flaggedAt
+    );
+
+    const inserted = db
+      .prepare(
+        `SELECT
+          transition_id, market_id, from_state, to_state,
+          reason, actor, rule_version_id, transitioned_at, created_at
+        FROM contract_lifecycle_history
+        WHERE transition_id = ?`
+      )
+      .get(transitionId) as unknown as RawLifecycleHistoryRow;
+
+    db.exec('COMMIT');
+    return Object.freeze({
+      flagged: true,
+      alreadyFlagged: false,
+      record: mapRawLifecycleRow(inserted),
+    });
   } catch (err) {
     try {
       db.exec('ROLLBACK');

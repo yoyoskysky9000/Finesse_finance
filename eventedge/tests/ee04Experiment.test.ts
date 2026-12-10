@@ -30,9 +30,13 @@ import {
   resolvePointInTimeHistoricalOutcomes,
 } from '../historical/index';
 import {
+  DEFAULT_SETTLEMENT_STALE_GRACE_HOURS,
+  SETTLEMENT_STALE_REASON,
   auditContractInLifecycle,
   conditionalTransitionActiveToSettlementPending,
+  getContractLifecycleHistory,
   getContractLifecycleState,
+  isContractFlaggedSettlementStale,
   recordContractSettlement,
   registerDiscoveredContract,
   transitionContractLifecycle,
@@ -145,7 +149,7 @@ function approveContractInDb(
 }
 
 describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
-  it('1. Registration flow works in OBSERVE mode, LIVE stays hard-disabled, and EE-03 config hash is unchanged', () => {
+  it('1. Registration flow works in OBSERVE mode with ee-ensemble-v1.1.0 & full kill criteria, LIVE stays hard-disabled, and EE-03 config hash is unchanged', () => {
     // Verify EE-03 config hash has NOT changed
     const ee03Config = createThirdExperimentConfig({ env: {} });
     assert.equal(computeEventEdgeConfigHash(ee03Config), EXPECTED_EE03_CONFIG_HASH);
@@ -155,6 +159,7 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
       const ee04Config = createFourthExperimentConfig({ env: {} });
       assert.equal(ee04Config.mode, 'OBSERVE');
       assert.equal(ee04Config.liveEnabled, false);
+      assert.equal(ee04Config.forecasting.ensembleVersion, 'ee-ensemble-v1.1.0');
       assert.equal(ee04Config.forecasting.ensembleWeights.p_base, 0.5);
       assert.equal(ee04Config.forecasting.ensembleWeights.p_quant, 0.5);
 
@@ -166,8 +171,27 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
       });
       assert.equal(reg1.experimentId, FOURTH_EXPERIMENT_ID);
       assert.equal(reg1.status, 'REGISTERED');
+      assert.equal(reg1.modelVersion, 'ee-ensemble-v1.1.0');
+      assert.equal(FOURTH_EXPERIMENT.modelVersion, 'ee-ensemble-v1.1.0');
       assert.equal(reg1.hypothesis, FOURTH_EXPERIMENT.hypothesis);
       assert.equal(reg1.configHash, computeEventEdgeConfigHash(ee04Config));
+
+      // Verify kill-criteria includes all 4 design kill conditions + Brier verdict rule
+      assert.match(reg1.killCriteria, /Brier/i);
+      assert.match(reg1.killCriteria, /passthrough|invariant/i);
+      assert.match(reg1.killCriteria, /rollback|wipe/i);
+      assert.match(reg1.killCriteria, /abstention-ceiling/i);
+      assert.match(reg1.killCriteria, /two-cycle degeneracy/i);
+
+      // Verify baked-in notes reflect §11 coefficients and contain no stale fallback values
+      assert.match(reg1.notes, /β0=-1\.00/);
+      assert.match(reg1.notes, /β\(z1\)=\+1\.60/);
+      assert.match(reg1.notes, /β\(z2\)=\+0\.80/);
+      assert.match(reg1.notes, /β\(z3\)=-0\.60/);
+      assert.match(reg1.notes, /β\(z4\)=\+0\.50/);
+      assert.match(reg1.notes, /45/);
+      assert.match(reg1.notes, /β\(z5\)=\+0\.30/);
+      assert.doesNotMatch(reg1.notes, /-0\.2|0\.35|0\.25|capped 60d/);
 
       // Idempotent second call returns identical record
       const reg2 = registerFourthExperiment(db, { config: ee04Config });
@@ -464,14 +488,28 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
     }
   });
 
-  it('4. Quant stage enforces frozen logistic formula, [0.08, 0.92] hard cap, missing-feature abstention, and strict 50/50 ensemble with zero passthrough', () => {
+  it('4. Quant stage enforces frozen §11 logistic constants, attainable [0.168, 0.900] range under [0.08, 0.92] guard, and strict 50/50 ensemble with SINGLE_STAGE_NO_ENSEMBLE / BOTH_STAGES_ABSTAINED', () => {
+    // Assert frozen §11 constants exactly
+    assert.equal(EE04_FROZEN_SPEC.quantIntercept, -1.0);
+    assert.equal(EE04_FROZEN_SPEC.quantWeights.z1TermYesFreq, 1.6);
+    assert.equal(EE04_FROZEN_SPEC.quantWeights.z2FamilyYesRate, 0.8);
+    assert.equal(EE04_FROZEN_SPEC.quantWeights.z3StrikeRank, -0.6);
+    assert.equal(EE04_FROZEN_SPEC.quantWeights.z4DaysToCloseScaled, 0.5);
+    assert.equal(EE04_FROZEN_SPEC.quantWeights.z5SeriesRecurrence, 0.3);
+    assert.equal(EE04_FROZEN_SPEC.quantDaysToCloseCapDays, 45);
+    assert.equal(EE04_FROZEN_SPEC.quantSeriesRecurrenceCap, 10);
+    assert.equal(EE04_FROZEN_SPEC.quantTermMinSampleSize, 4);
+    assert.equal(EE04_FROZEN_SPEC.quantProbabilityMin, 0.08);
+    assert.equal(EE04_FROZEN_SPEC.quantProbabilityMax, 0.92);
+
     const { db } = initializeEventEdgeLedger(':memory:');
     try {
       const config = createFourthExperimentConfig({ env: {} });
       const family = 'KXEARNINGSMENTIONAAPL';
       const forecastTs = '2026-12-01T00:00:00.000Z';
 
-      // Seed 20 family outcomes: 10 for term 'alpha' (all YES -> z1=1.0), 10 for term 'beta' (all NO -> z1=0.0)
+      // Seed 20 family outcomes across 20 distinct events (seriesOccurrences=20 -> z5 = min(20,10)/10 = 1.0):
+      // 10 for term 'alpha' (all YES -> z1=1.0), 10 for term 'beta' (all NO -> z1=0.0) -> z2 = 10/20 = 0.5
       seedHistoricalRows(db, {
         family,
         termKey: 'alpha',
@@ -495,7 +533,8 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
         excludeEventId: 'KXEARNINGSMENTIONAAPL-26DEC',
       });
 
-      // (a) Missing z1 (unseen term) -> quant ABSTAINS with MISSING_FEATURE, AND ensemble ABSTAINS (even though p_base succeeds at family n=20!)
+      // (a) Single-stage abstention: missing z1 -> p_quant ABSTAINS (MISSING_FEATURE), p_base succeeds (family n=20),
+      //     p_ensemble MUST abstain with SINGLE_STAGE_NO_ENSEMBLE (zero passthrough)
       const missingTermCtx: Ee04MarketSnapshotContext = {
         marketId: 'KXEARNINGSMENTIONAAPL-26DEC-UNSEEN',
         eventId: 'KXEARNINGSMENTIONAAPL-26DEC',
@@ -521,11 +560,45 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
       assert.equal(missingBundle.pEnsemble.record.status, 'ABSTAINED', 'NO single-stage passthrough allowed');
       assert.equal(missingBundle.pEnsemble.record.probability, null);
       assert.equal(missingBundle.pEnsemble.record.ensembleMetadata?.singleStageFallback, false);
-      assert.ok(
-        missingBundle.pEnsemble.record.abstentionReasons.some((r) => r.code === 'MISSING_FEATURE')
+      assert.equal(
+        missingBundle.pEnsemble.record.abstentionReasons[0]?.code,
+        'SINGLE_STAGE_NO_ENSEMBLE'
       );
 
-      // (b) Exact logistic math check (z1=1.0, z2=0.5, z3=0.5 for middle ticker of 3, z4=10d, z5=1)
+      // (a2) Both-stages abstention: empty history -> p_base ABSTAINS (MISSING_REFERENCE_CLASS),
+      //      p_quant ABSTAINS (MISSING_FEATURE), p_ensemble MUST abstain with BOTH_STAGES_ABSTAINED
+      const emptyHist = resolvePointInTimeHistoricalOutcomes(db, {
+        family: 'KXEMPTYFAMILY',
+        forecastTimestamp: forecastTs,
+        excludeEventId: 'KXEMPTYFAMILY-26DEC',
+      });
+      const bothAbstainBundle = evaluateEe04MarketStages({
+        context: {
+          ...missingTermCtx,
+          marketId: 'KXEMPTYFAMILY-26DEC-A',
+          eventId: 'KXEMPTYFAMILY-26DEC',
+          family: 'KXEMPTYFAMILY',
+          seriesTicker: 'KXEMPTYFAMILY',
+          frozenEventMarketTickers: ['KXEMPTYFAMILY-26DEC-A'],
+        },
+        historical: emptyHist,
+        config,
+        forecastTimestamp: forecastTs,
+      });
+      assert.equal(bothAbstainBundle.pBase.record.status, 'ABSTAINED');
+      assert.equal(bothAbstainBundle.pBase.record.abstentionReasons[0]?.code, 'MISSING_REFERENCE_CLASS');
+      assert.equal(bothAbstainBundle.pQuant.record.status, 'ABSTAINED');
+      assert.equal(bothAbstainBundle.pQuant.record.abstentionReasons[0]?.code, 'MISSING_FEATURE');
+      assert.equal(bothAbstainBundle.pEnsemble.record.status, 'ABSTAINED');
+      assert.equal(bothAbstainBundle.pEnsemble.record.probability, null);
+      assert.equal(
+        bothAbstainBundle.pEnsemble.record.abstentionReasons[0]?.code,
+        'BOTH_STAGES_ABSTAINED'
+      );
+
+      // (b) Exact §11 logistic math check:
+      //     z1=1.0, z2=0.5, z3=0.5 (middle of 3 tickers), dtc=15d -> z4=min(15,45)/45 = 1/3,
+      //     occ=20 -> z5=min(20,10)/10 = 1.0
       const tickers = [
         'KXEARNINGSMENTIONAAPL-26DEC-A',
         'KXEARNINGSMENTIONAAPL-26DEC-B',
@@ -537,8 +610,8 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
         family,
         seriesTicker: family,
         termKey: 'alpha',
-        closeTimeUtc: '2026-12-11T00:00:00.000Z', // 10 days -> z4 = 10 -> +0.35*(10/10) = +0.35
-        expirationTimeUtc: '2026-12-12T00:00:00.000Z',
+        closeTimeUtc: '2026-12-16T00:00:00.000Z', // 15 days -> z4 = 15/45 = 1/3
+        expirationTimeUtc: '2026-12-17T00:00:00.000Z',
         ruleVersionId: null,
         dataSnapshotId: 'snap_mid',
         frozenEventMarketTickers: tickers,
@@ -549,8 +622,13 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
         config,
         forecastTimestamp: forecastTs,
       });
-      const expectedEta = -0.2 + 1.6 * 1.0 + 0.9 * 0.5 - 0.6 * 0.5 + 0.35 * (10 / 10) + 0.25 * 1;
+      const expectedZ4 = Math.min(15, 45) / 45;
+      const expectedZ5 = Math.min(20, 10) / 10;
+      const expectedEta =
+        -1.0 + 1.6 * 1.0 + 0.8 * 0.5 - 0.6 * 0.5 + 0.5 * expectedZ4 + 0.3 * expectedZ5;
       const expectedQuant = 1 / (1 + Math.exp(-expectedEta));
+      assert.equal(midBundle.pQuant.features?.z4DaysToCloseScaled, expectedZ4);
+      assert.equal(midBundle.pQuant.features?.z5SeriesRecurrence, expectedZ5);
       assert.equal(midBundle.pQuant.linearPredictor, expectedEta);
       assert.equal(midBundle.pQuant.record.probability, expectedQuant);
       assert.equal(midBundle.pBase.record.probability, (10 + 1) / (10 + 2));
@@ -559,10 +637,13 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
         0.5 * midBundle.pBase.record.probability! + 0.5 * midBundle.pQuant.record.probability!
       );
 
-      // (c) Hard upper cap at 0.92 (z1=1, z2=1, z3=0, z4=120d capped at 60d -> +2.1, z5=1 -> eta=4.65 -> sigmoid>0.99 -> capped 0.92)
-      const capDb = initializeEventEdgeLedger(':memory:').db;
+      // (c) Partial series recurrence (occ=5 -> z5 = 5/10 = 0.5) & attainable extrema [0.168, 0.900]
+      //     (verifying the [0.08, 0.92] hard cap never binds under §11 constants)
+      const extDb = initializeEventEdgeLedger(':memory:').db;
       try {
-        seedHistoricalRows(capDb, {
+        // Max extreme: z1=1, z2=1, z3=0, dtc=90d capped at 45d -> z4=1, occ=10 -> z5=1
+        // eta_max = -1.0 + 1.6 + 0.8 - 0 + 0.5 + 0.3 = 2.20 -> sigmoid(2.20) ≈ 0.90025 < 0.92
+        seedHistoricalRows(extDb, {
           family: 'KXHIGH',
           termKey: 'high',
           count: 10,
@@ -570,7 +651,7 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
           eventPrefix: 'KXHIGH-E',
           tickerPrefix: 'KXHIGH-T',
         });
-        const highHist = resolvePointInTimeHistoricalOutcomes(capDb, {
+        const highHist = resolvePointInTimeHistoricalOutcomes(extDb, {
           family: 'KXHIGH',
           forecastTimestamp: forecastTs,
           excludeEventId: 'KXHIGH-TARGET',
@@ -581,8 +662,8 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
           family: 'KXHIGH',
           seriesTicker: 'KXHIGH',
           termKey: 'high',
-          closeTimeUtc: '2027-04-01T00:00:00.000Z', // > 60 days -> z4 capped at 60
-          expirationTimeUtc: '2027-04-02T00:00:00.000Z',
+          closeTimeUtc: '2027-03-01T00:00:00.000Z', // 90 days -> capped at 45 -> z4 = 1.0
+          expirationTimeUtc: '2027-03-02T00:00:00.000Z',
           ruleVersionId: null,
           dataSnapshotId: 'snap_high',
           frozenEventMarketTickers: ['KXHIGH-TARGET-A', 'KXHIGH-TARGET-B'],
@@ -593,20 +674,27 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
           config,
           forecastTimestamp: forecastTs,
         });
-        assert.equal(highQuant.features?.z4DaysToCloseCapped, 60);
-        assert.equal(highQuant.record.probability, EE04_FROZEN_SPEC.quantProbabilityMax);
-        assert.equal(highQuant.record.probability, 0.92);
+        assert.equal(highQuant.features?.cappedDaysToClose, 45);
+        assert.equal(highQuant.features?.z4DaysToCloseScaled, 1.0);
+        assert.equal(highQuant.features?.z5SeriesRecurrence, 1.0);
+        const expectedMaxEta = -1.0 + 1.6 * 1 + 0.8 * 1 - 0.6 * 0 + 0.5 * 1 + 0.3 * 1;
+        const expectedMaxProb = 1 / (1 + Math.exp(-expectedMaxEta));
+        assert.ok(Math.abs(highQuant.linearPredictor! - expectedMaxEta) < 1e-12);
+        assert.ok(Math.abs(highQuant.record.probability! - expectedMaxProb) < 1e-12);
+        assert.equal(highQuant.record.featureMetadata?.capped, false);
+        assert.ok(highQuant.record.probability! > 0.90 && highQuant.record.probability! < 0.92);
 
-        // Hard lower bound check: probability is strictly >= 0.08 and <= 0.92 even for lowest possible z1=0, z2=0, z3=1, z4=0, z5=0
-        seedHistoricalRows(capDb, {
+        // Partial recurrence + min extreme check: 4 outcomes all in 4 distinct events -> occ=4 -> z5 = 0.4;
+        // z1=0, z2=0, z3=1, dtc=0 -> z4=0
+        seedHistoricalRows(extDb, {
           family: 'KXLOW',
           termKey: 'low',
-          count: 10,
+          count: 4,
           yesCount: 0,
           eventPrefix: 'KXLOW-E',
           tickerPrefix: 'KXLOW-T',
         });
-        const lowHist = resolvePointInTimeHistoricalOutcomes(capDb, {
+        const lowHist = resolvePointInTimeHistoricalOutcomes(extDb, {
           family: 'KXLOW',
           forecastTimestamp: forecastTs,
           excludeEventId: 'KXLOW-TARGET',
@@ -629,10 +717,244 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
           config,
           forecastTimestamp: forecastTs,
         });
-        assert.ok(lowQuant.record.probability! >= 0.08 && lowQuant.record.probability! <= 0.92);
+        assert.equal(lowQuant.features?.seriesOccurrences, 4);
+        assert.equal(lowQuant.features?.z5SeriesRecurrence, 0.4);
+        const expectedLowEta = -1.0 + 1.6 * 0 + 0.8 * 0 - 0.6 * 1 + 0.5 * 0 + 0.3 * 0.4;
+        const expectedLowProb = 1 / (1 + Math.exp(-expectedLowEta));
+        assert.ok(Math.abs(lowQuant.linearPredictor! - expectedLowEta) < 1e-12);
+        assert.ok(Math.abs(lowQuant.record.probability! - expectedLowProb) < 1e-12);
+        assert.equal(lowQuant.record.featureMetadata?.capped, false);
+        assert.ok(lowQuant.record.probability! >= 0.168 && lowQuant.record.probability! <= 0.92);
       } finally {
-        capDb.close();
+        extDb.close();
       }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('4b. Quant z1 enforces n >= 4 family+term minimum (abstains MISSING_FEATURE at n=1,2,3; forecasts at n=4) independently of base-rate n>=8/n>=20', () => {
+    const { db } = initializeEventEdgeLedger(':memory:');
+    try {
+      const config = createFourthExperimentConfig({ env: {} });
+      const family = 'KXEARNINGSMENTIONAAPL';
+      const forecastTs = '2026-12-01T00:00:00.000Z';
+
+      // Seed 20 other-term family rows so p_base ALWAYS succeeds via family level (n>=20)
+      seedHistoricalRows(db, {
+        family,
+        termKey: 'other_term',
+        count: 20,
+        yesCount: 10,
+        eventPrefix: 'KXEARNINGSMENTIONAAPL-OTHER',
+        tickerPrefix: 'KXEARNINGSMENTIONAAPL-OTHER',
+      });
+
+      const targetCtx: Ee04MarketSnapshotContext = {
+        marketId: 'KXEARNINGSMENTIONAAPL-26DEC-NEWTERM',
+        eventId: 'KXEARNINGSMENTIONAAPL-26DEC',
+        family,
+        seriesTicker: family,
+        termKey: 'new_term',
+        closeTimeUtc: '2026-12-16T00:00:00.000Z',
+        expirationTimeUtc: '2026-12-17T00:00:00.000Z',
+        ruleVersionId: null,
+        dataSnapshotId: 'snap_z1_thresh',
+        frozenEventMarketTickers: ['KXEARNINGSMENTIONAAPL-26DEC-NEWTERM'],
+      };
+
+      // At n = 1, 2, 3: p_quant MUST abstain with MISSING_FEATURE, while p_base succeeds (family n>=20)
+      // and p_ensemble MUST abstain with SINGLE_STAGE_NO_ENSEMBLE.
+      for (let n = 1; n <= 3; n += 1) {
+        appendHistoricalFamilyOutcome(db, {
+          family,
+          termKey: 'new_term',
+          marketTicker: `KXEARNINGSMENTIONAAPL-NT-${n}`,
+          eventId: `KXEARNINGSMENTIONAAPL-NTEV-${n}`,
+          outcomeYes: n % 2 === 1 ? 1 : 0,
+          closeTime: `2026-11-0${n}T12:00:00.000Z`,
+          source: 'test_seed',
+          ingestedAt: '2026-11-20T00:00:00.000Z',
+        });
+
+        const hist = resolvePointInTimeHistoricalOutcomes(db, {
+          family,
+          forecastTimestamp: forecastTs,
+          excludeEventId: targetCtx.eventId,
+        });
+        assert.equal(hist.byTermKey.get('new_term')?.n, n);
+
+        const bundle = evaluateEe04MarketStages({
+          context: targetCtx,
+          historical: hist,
+          config,
+          forecastTimestamp: forecastTs,
+        });
+        assert.equal(bundle.pBase.record.status, 'FORECAST', `p_base should succeed at n_term=${n} via family n>=20`);
+        assert.equal(bundle.pBase.levelUsed, 'FAMILY');
+        assert.equal(bundle.pQuant.record.status, 'ABSTAINED', `p_quant MUST abstain at n_term=${n} (< 4)`);
+        assert.equal(bundle.pQuant.record.probability, null);
+        assert.equal(bundle.pQuant.record.abstentionReasons[0]?.code, 'MISSING_FEATURE');
+        assert.equal(bundle.pEnsemble.record.status, 'ABSTAINED');
+        assert.equal(
+          bundle.pEnsemble.record.abstentionReasons[0]?.code,
+          'SINGLE_STAGE_NO_ENSEMBLE'
+        );
+      }
+
+      // Add 4th outcome for 'new_term' (k=3 out of n=4 -> z1 = 0.75) -> p_quant now FORECASTS
+      // while p_base still uses FAMILY level (since 4 < 8) and p_ensemble produces 50/50 FORECAST.
+      appendHistoricalFamilyOutcome(db, {
+        family,
+        termKey: 'new_term',
+        marketTicker: 'KXEARNINGSMENTIONAAPL-NT-4',
+        eventId: 'KXEARNINGSMENTIONAAPL-NTEV-4',
+        outcomeYes: 1,
+        closeTime: '2026-11-04T12:00:00.000Z',
+        source: 'test_seed',
+        ingestedAt: '2026-11-20T00:00:00.000Z',
+      });
+
+      const hist4 = resolvePointInTimeHistoricalOutcomes(db, {
+        family,
+        forecastTimestamp: forecastTs,
+        excludeEventId: targetCtx.eventId,
+      });
+      assert.equal(hist4.byTermKey.get('new_term')?.n, 4);
+      const bundle4 = evaluateEe04MarketStages({
+        context: targetCtx,
+        historical: hist4,
+        config,
+        forecastTimestamp: forecastTs,
+      });
+      assert.equal(bundle4.pBase.levelUsed, 'FAMILY', 'p_base still requires n>=8 for family+term');
+      assert.equal(bundle4.pQuant.record.status, 'FORECAST', 'p_quant forecasts at n_term=4');
+      assert.equal(bundle4.pQuant.features?.z1TermYesFreq, 3 / 4);
+      assert.equal(bundle4.pEnsemble.record.status, 'FORECAST');
+      assert.equal(
+        bundle4.pEnsemble.record.probability,
+        0.5 * bundle4.pBase.record.probability! + 0.5 * bundle4.pQuant.record.probability!
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  it('4c. Quant z3 uses strike percentile rank/(count-1) (0=lowest, 1=highest, 0.5 singleton) for strike markets and lexicographic ticker percentile for non-strike markets', () => {
+    // Convention documented & asserted:
+    //   rank / (count - 1), where 0 = lowest, 1 = highest, and 0.5 when count === 1.
+    //   - Strike markets (numeric strike extracted from frozen snapshot): numerical strike percentile within event's strike set.
+    //   - Non-strike markets: ascending lexicographic ticker index percentile within event's frozen ticker set.
+    const { db } = initializeEventEdgeLedger(':memory:');
+    try {
+      const config = createFourthExperimentConfig({ env: {} });
+      const forecastTs = '2026-12-01T00:00:00.000Z';
+
+      // Build 4 strike markets in one event whose lexicographic ticker order ('T10' < 'T2' < 'T20' < 'T5')
+      // DIFFERS from their numerical strike order (2 < 5 < 10 < 20).
+      const family = 'KXCPI';
+      const eventTicker = 'KXCPI-26DEC';
+      const strikeMarkets = [
+        { ticker: 'KXCPI-26DEC-T10', strike: 10, expectedZ3: 2 / 3 },
+        { ticker: 'KXCPI-26DEC-T2', strike: 2, expectedZ3: 0 },
+        { ticker: 'KXCPI-26DEC-T20', strike: 20, expectedZ3: 1 },
+        { ticker: 'KXCPI-26DEC-T5', strike: 5, expectedZ3: 1 / 3 },
+      ];
+
+      // Seed >=4 historical outcomes for each strike term_key (>=2, >=5, >=10, >=20)
+      for (const sm of strikeMarkets) {
+        seedHistoricalRows(db, {
+          family,
+          termKey: `>=${sm.strike}`,
+          count: 5,
+          yesCount: 3,
+          eventPrefix: `KXCPI-HIST-${sm.strike}`,
+          tickerPrefix: `KXCPI-HIST-${sm.strike}`,
+        });
+      }
+
+      const hist = resolvePointInTimeHistoricalOutcomes(db, {
+        family,
+        forecastTimestamp: forecastTs,
+        excludeEventId: eventTicker,
+      });
+
+      const snapshots = strikeMarkets.map((sm) =>
+        normalizeKalshiMarketToSnapshot(
+          makeClearKalshiMarket({
+            ticker: sm.ticker,
+            event_ticker: eventTicker,
+            series_ticker: family,
+            yes_sub_title: undefined,
+            custom_strike: null,
+            floor_strike: sm.strike,
+            close_time: '2026-12-16T00:00:00.000Z',
+          }),
+          null,
+          forecastTs,
+          { discoverySource: 'TARGETED' }
+        )
+      );
+      const allTickers = snapshots.map((s) => s.marketTicker);
+      const allStrikes = strikeMarkets.map((sm) => sm.strike);
+
+      for (let i = 0; i < strikeMarkets.length; i += 1) {
+        const sm = strikeMarkets[i];
+        const ctx = buildEe04SnapshotContext(snapshots[i], family, allTickers, null, allStrikes);
+        assert.equal(ctx.strikeValue, sm.strike);
+        const q = evaluateEe04Quant({
+          context: ctx,
+          historical: hist,
+          config,
+          forecastTimestamp: forecastTs,
+        });
+        assert.equal(q.record.status, 'FORECAST');
+        assert.equal(q.features?.z3Method, 'STRIKE_PERCENTILE');
+        assert.ok(
+          Math.abs(q.features!.z3StrikeRank - sm.expectedZ3) < 1e-12,
+          `strike ${sm.strike} expected z3=${sm.expectedZ3}, got ${q.features?.z3StrikeRank}`
+        );
+      }
+
+      // Singleton strike market -> z3 = 0.5
+      const singletonStrikeCtx = buildEe04SnapshotContext(
+        snapshots[0],
+        family,
+        [snapshots[0].marketTicker],
+        null,
+        [strikeMarkets[0].strike]
+      );
+      const singletonStrikeQ = evaluateEe04Quant({
+        context: singletonStrikeCtx,
+        historical: hist,
+        config,
+        forecastTimestamp: forecastTs,
+      });
+      assert.equal(singletonStrikeQ.features?.z3Method, 'STRIKE_PERCENTILE');
+      assert.equal(singletonStrikeQ.features?.z3StrikeRank, 0.5);
+
+      // Singleton non-strike market -> z3 = 0.5 (TICKER_LEXICOGRAPHIC_PERCENTILE)
+      const singletonNonStrikeCtx: Ee04MarketSnapshotContext = {
+        marketId: 'KXCPI-26DEC-ONLY',
+        eventId: eventTicker,
+        family,
+        seriesTicker: family,
+        termKey: '>=10',
+        closeTimeUtc: '2026-12-16T00:00:00.000Z',
+        expirationTimeUtc: '2026-12-17T00:00:00.000Z',
+        ruleVersionId: null,
+        dataSnapshotId: 'snap_single_non_strike',
+        frozenEventMarketTickers: ['KXCPI-26DEC-ONLY'],
+        strikeValue: null,
+      };
+      const singletonNonStrikeQ = evaluateEe04Quant({
+        context: singletonNonStrikeCtx,
+        historical: hist,
+        config,
+        forecastTimestamp: forecastTs,
+      });
+      assert.equal(singletonNonStrikeQ.features?.z3Method, 'TICKER_LEXICOGRAPHIC_PERCENTILE');
+      assert.equal(singletonNonStrikeQ.features?.z3StrikeRank, 0.5);
     } finally {
       db.close();
     }
@@ -828,7 +1150,7 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
     }
   });
 
-  it('7. Anti-degeneracy circuit breaker trips on >=3 identical quant outputs + linear predictors in one event, cascades void to ensemble in same tx, and records 2-cycle kill condition', async () => {
+  it('7. Anti-degeneracy circuit breaker trips ONLY when >=3 markets have identical p_quant & linearPredictor AND differing feature vectors, voids as DEGENERATE_CONSTANT + cascades, and records 2-cycle kill', async () => {
     const { db } = initializeEventEdgeLedger(':memory:');
     try {
       const config = createFourthExperimentConfig({ env: {} });
@@ -858,7 +1180,8 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
         ),
       });
 
-      // Deterministic degenerate quant evaluator returning exact identical IEEE-754 probability & linearPredictor
+      // Degenerate quant evaluator: preserves real differing feature vectors (z3 = 0, 0.5, 1)
+      // while stamping identical IEEE-754 probability & linearPredictor -> MUST trip DEGENERATE_CONSTANT!
       const degenerateQuantOverride = (params: Parameters<typeof evaluateEe04Quant>[0]) => {
         const real = evaluateEe04Quant(params);
         const forcedEta = 0.8521964439290727;
@@ -880,7 +1203,6 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
         });
       };
 
-      // Unit check: 2 identical markets do NOT trip; 3 identical markets DO trip
       const c1 = await runEe04Cycle(db, {
         asOf: '2026-12-09T12:00:00.000Z',
         config,
@@ -899,7 +1221,7 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
       assert.equal(c1.forecasting.forecastedCount, 0);
       assert.equal(c1.forecasting.abstainedCount, 3);
 
-      // Verify all 3 markets have appended superseding ABSTAINED rows for BOTH p_quant AND p_ensemble
+      // Verify all 3 markets have appended superseding ABSTAINED rows with reason DEGENERATE_CONSTANT
       for (const suffix of ['A', 'B', 'C']) {
         const mId = `KXEARNINGSMENTIONAAPL-26DEC20-${suffix}`;
         const eff = getEffectiveForecastsForExperimentMarket(db, FOURTH_EXPERIMENT_ID, mId);
@@ -907,12 +1229,52 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
         assert.equal(eff.p_quant?.status, 'ABSTAINED');
         assert.equal(eff.p_quant?.probability, null);
         assert.ok(eff.p_quant?.supersedesForecastId);
-        assert.equal(eff.p_quant?.abstentionReasons[0]?.code, 'QUANT_DEGENERACY_BREAKER_TRIPPED');
+        assert.equal(eff.p_quant?.abstentionReasons[0]?.code, 'DEGENERATE_CONSTANT');
         assert.equal(eff.p_ensemble?.status, 'ABSTAINED');
         assert.equal(eff.p_ensemble?.probability, null);
         assert.ok(eff.p_ensemble?.supersedesForecastId);
-        assert.equal(eff.p_ensemble?.abstentionReasons[0]?.code, 'QUANT_DEGENERACY_BREAKER_TRIPPED');
+        assert.equal(eff.p_ensemble?.abstentionReasons[0]?.code, 'DEGENERATE_CONSTANT');
+        const outcome = c1.marketOutcomes.find((o) => o.marketId === mId);
+        assert.deepEqual(outcome?.reasonCodes, ['DEGENERATE_CONSTANT']);
       }
+
+      // Identical outputs from IDENTICAL feature vectors are NOT degeneracy -> MUST NOT trip or void!
+      const identicalInputsCandidates = c1.forecasting.degeneracyGroupsTripped[0].members.map(
+        (m) => ({
+          ...m,
+          features: {
+            z1TermYesFreq: 0.6,
+            z2FamilyYesRate: 0.6,
+            z3StrikeRank: 0.5,
+            z4DaysToCloseScaled: 11 / 45,
+            z5SeriesRecurrence: 1.0,
+          },
+          quantForecast: {
+            ...m.quantForecast,
+            featureMetadata: {
+              ...(m.quantForecast.featureMetadata ?? {}),
+              z1: 0.6,
+              z2: 0.6,
+              z3: 0.5,
+              z4: 11 / 45,
+              z5: 1.0,
+            },
+          },
+        })
+      );
+      assert.equal(
+        detectQuantDegeneracyGroups(identicalInputsCandidates).length,
+        0,
+        'identical outputs from identical feature vectors must NOT trip degeneracy breaker'
+      );
+
+      // Direct detector check: 2 differing-feature identical-output markets do NOT trip (< 3)
+      assert.equal(
+        detectQuantDegeneracyGroups(
+          c1.forecasting.degeneracyGroupsTripped[0].members.slice(0, 2)
+        ).length,
+        0
+      );
 
       // Trip a second separate cycle -> degeneracy kill condition (2 separate cycles) triggers
       const c2 = await runEe04Cycle(db, {
@@ -935,14 +1297,6 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
       assert.equal(evalReport.gate.degeneracyBreakerTripCycles, 2);
       assert.equal(evalReport.gate.degeneracyKillTriggered, true);
       assert.equal(evalReport.gate.verdict, 'FAIL');
-
-      // Direct detector check: 2 identical markets do NOT trip
-      assert.equal(
-        detectQuantDegeneracyGroups(
-          c1.forecasting.degeneracyGroupsTripped[0].members.slice(0, 2)
-        ).length,
-        0
-      );
     } finally {
       db.close();
     }
@@ -1098,6 +1452,71 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
       };
       assert.equal(parsedFlag.originalOutcome, 'YES');
       assert.equal(parsedFlag.kalshiReportedOutcome, 'NO');
+
+      // (f) SETTLEMENT_STALE flag: contract still SETTLEMENT_PENDING past expected settlement window
+      //     (expiration_time_utc + DEFAULT_SETTLEMENT_STALE_GRACE_HOURS = 48h) gets flagged
+      //     SETTLEMENT_STALE in contract_lifecycle_history & ee04_cycle_events (flag only, no state change)
+      assert.equal(DEFAULT_SETTLEMENT_STALE_GRACE_HOURS, 48);
+      const mStale = makeClearKalshiMarket({
+        ticker: 'KXEARNINGSMENTIONAAPL-26DEC10-STALE',
+        event_ticker: 'KXEARNINGSMENTIONAAPL-26DEC10',
+        close_time: '2026-12-10T22:00:00.000Z',
+        expiration_time: '2026-12-11T00:00:00.000Z',
+      });
+      approveContractInDb(db, mStale, '2026-12-09T12:00:00.000Z');
+      transitionContractLifecycle(db, {
+        marketId: mStale.ticker,
+        toState: 'ACTIVE',
+        reason: 'ACTIVE',
+        actor: 'test',
+        transitionedAt: '2026-12-09T12:05:00.000Z',
+      });
+
+      // Within grace window (asOf = expiration + 24h = 2026-12-12T00:00:00Z): advances to SETTLEMENT_PENDING, NOT stale
+      const sweepInWindow = await runEe04SettlementSweep(db, {
+        experimentId: FOURTH_EXPERIMENT_ID,
+        cycleId: 'cyc_stale_1',
+        asOf: '2026-12-12T00:00:00.000Z',
+        marketByTicker: {
+          [mStale.ticker]: { ...mStale, status: 'closed', result: '' },
+        },
+      });
+      assert.equal(getContractLifecycleState(db, mStale.ticker), 'SETTLEMENT_PENDING');
+      assert.deepEqual(sweepInWindow.staleSettlementFlaggedMarkets, []);
+      assert.equal(isContractFlaggedSettlementStale(db, mStale.ticker), false);
+
+      // Past grace window (asOf = expiration + 49h = 2026-12-13T01:00:00Z): flagged SETTLEMENT_STALE, state STILL SETTLEMENT_PENDING
+      const sweepStale = await runEe04SettlementSweep(db, {
+        experimentId: FOURTH_EXPERIMENT_ID,
+        cycleId: 'cyc_stale_2',
+        asOf: '2026-12-13T01:00:00.000Z',
+        marketByTicker: {
+          [mStale.ticker]: { ...mStale, status: 'closed', result: '' },
+        },
+      });
+      assert.deepEqual(sweepStale.staleSettlementFlaggedMarkets, [mStale.ticker]);
+      assert.equal(
+        getContractLifecycleState(db, mStale.ticker),
+        'SETTLEMENT_PENDING',
+        'SETTLEMENT_STALE is flag-only and must NOT change lifecycle state'
+      );
+      assert.equal(isContractFlaggedSettlementStale(db, mStale.ticker), true);
+
+      const staleHistory = getContractLifecycleHistory(db, mStale.ticker);
+      const staleEntry = staleHistory[staleHistory.length - 1];
+      assert.equal(staleEntry.fromState, 'SETTLEMENT_PENDING');
+      assert.equal(staleEntry.toState, 'SETTLEMENT_PENDING');
+      assert.equal(staleEntry.reason, SETTLEMENT_STALE_REASON);
+
+      const staleEventRow = db
+        .prepare(
+          `SELECT event_type, contract_id, details_json
+           FROM ee04_cycle_events
+           WHERE event_type = 'SETTLEMENT_STALE' AND contract_id = ?`
+        )
+        .get(mStale.ticker) as { event_type: string; contract_id: string; details_json: string };
+      assert.ok(staleEventRow);
+      assert.equal(staleEventRow.event_type, 'SETTLEMENT_STALE');
     } finally {
       db.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

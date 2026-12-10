@@ -48,6 +48,7 @@ export {
 
 export {
   EE04_FROZEN_SPEC,
+  extractNumericStrikeFromSnapshot,
   buildEe04SnapshotContext,
   evaluateEe04BaseRate,
   computeEe04QuantFeatures,
@@ -56,6 +57,7 @@ export {
   evaluateEe04MarketStages,
   detectQuantDegeneracyGroups,
   buildSupersededAbstainedForecast,
+  type Ee04Z3Method,
   type Ee04MarketSnapshotContext,
   type Ee04BaseRateEvaluation,
   type Ee04QuantFeatures,

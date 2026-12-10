@@ -24,6 +24,8 @@ export interface FourthPreRegisteredExperimentSpec {
   readonly experimentId: typeof FOURTH_EXPERIMENT_ID;
   readonly experiment_id: typeof FOURTH_EXPERIMENT_ID;
   readonly runMode: typeof FOURTH_EXPERIMENT_RUN_MODE;
+  readonly modelVersion: typeof EE04_FROZEN_SPEC.ensembleVersion;
+  readonly model_version: typeof EE04_FROZEN_SPEC.ensembleVersion;
   readonly title: string;
   readonly hypothesis: string;
   readonly sampleDefinition: string;
@@ -47,10 +49,15 @@ const FOURTH_EXPERIMENT_SAMPLE_DEFINITION =
   'All markets in the targeted families — series resolved from prefixes KXEARNINGSMENTION and KXFEDMENTION, plus series KXFEDDECISION — that reach APPROVED, receive a strict two-stage 50/50 p_ensemble FORECAST (no single-stage passthrough), carry a valid two-sided YES bid/ask midpoint in the frozen snapshot, and settle binary YES/NO during the window. Markets without a two-sided quote in the frozen snapshot are excluded from the gate sample and reported separately (not counted as abstentions). Minimum settled sample: 100 settled forecasted markets (or 90 days from registration).';
 
 const FOURTH_EXPERIMENT_KILL_CRITERIA =
-  'Cluster bootstrap over events (event_id, 10,000 resamples, 95% percentile CI) on paired Brier difference (ensemble - market two-sided midpoint): PASS requires paired Brier diff < 0 and 95% CI upper bound < 0 on at least 100 settled scored markets. Kill condition: anti-degeneracy quant circuit breaker tripping in 2 separate cycles, or 95% CI upper bound >= 0 at sample completion.';
+  'Brier verdict rule: cluster bootstrap over events (event_id, 10,000 resamples, 95% percentile CI) on paired Brier difference (ensemble - market two-sided midpoint); PASS requires paired Brier diff < 0 and 95% CI upper bound < 0 on at least 100 settled scored markets, while 95% CI upper bound >= 0 or INSUFFICIENT_DATA at sample/window completion (100 settled scored markets or 90 days) closes KILLED. ' +
+  'Hard kill conditions (immediate KILLED): ' +
+  '(1) Passthrough / invariant kill: any numeric p_ensemble row persisted with singleStageFallback=true or without both referenced p_base and p_quant rows currently FORECAST with non-null probabilities (write-time persistence invariant breach); ' +
+  '(2) Rollback / wipe kill: any detected ledger wipe or destructive rollback (LEDGER_WIPE_DETECTED / snapshot regression reducing persisted ledger counts); ' +
+  '(3) Abstention-ceiling kill: sustained abstention rate exceeding the design abstention ceiling preventing valid sample accrual; ' +
+  '(4) Two-cycle degeneracy kill: anti-degeneracy quant circuit breaker (DEGENERATE_CONSTANT: >=3 markets in one event with identical p_quant and identical linear predictors from differing feature vectors) tripping in 2 separate cycles.';
 
 const FOURTH_EXPERIMENT_NOTES =
-  'run_mode=OBSERVE (forecasts only, no shadow fills; LIVE hard-disabled). Point-in-time historical_family_outcomes (append-only, own-event excluded, close_time < forecast_timestamp); p_base Laplace (n>=8 family+term, else n>=20 family, else ABSTAINED MISSING_REFERENCE_CLASS); p_quant fixed logistic over 5 price-blind features (intercept=-0.2, z1:+1.6, z2:+0.9, z3:-0.6, z4:+0.35/10d capped 60d, z5:+0.25, output capped [0.08, 0.92]) with >=3 identical-output per-event degeneracy breaker cascading via supersession; strict 50/50 p_ensemble with zero passthrough branch and write-time persistence invariant; one-attempt rule; single-flight cycle lock.';
+  'run_mode=OBSERVE (forecasts only, no shadow fills; LIVE hard-disabled); model_version=ee-ensemble-v1.1.0. Point-in-time historical_family_outcomes (append-only, own-event excluded, close_time < forecast_timestamp); p_base Laplace (k+1)/(n+2) (n>=8 family+term, else n>=20 family, else ABSTAINED MISSING_REFERENCE_CLASS); p_quant fixed logistic over 5 price-blind features (design §11 / §5.2: β0=-1.00, β(z1)=+1.60 with n>=4 family+term minimum else MISSING_FEATURE, β(z2)=+0.80, β(z3)=-0.60 using strike percentile rank/(count-1) for strike markets else ascending lexicographic ticker percentile with 0.5 for singleton, β(z4)=+0.50 with z4=min(daysToClose,45)/45, β(z5)=+0.30 with z5=min(seriesOccurrences,10)/10; attainable range [0.168, 0.900], hard-cap guard [0.08, 0.92]) with >=3 per-event differing-feature-vector degeneracy breaker voiding via supersession as DEGENERATE_CONSTANT and cascading to p_ensemble; strict 50/50 p_ensemble (SINGLE_STAGE_NO_ENSEMBLE if one stage abstains, BOTH_STAGES_ABSTAINED if both abstain; zero passthrough branch and write-time persistence invariant); one-attempt rule; single-flight cycle lock; SETTLEMENT_STALE flag on overdue SETTLEMENT_PENDING contracts.';
 
 /**
  * Pre-registered frozen specification for `EE-V1-BASERATE-04` ("EE-04").
@@ -60,6 +67,8 @@ export const FOURTH_EXPERIMENT: FourthPreRegisteredExperimentSpec = Object.freez
   experimentId: FOURTH_EXPERIMENT_ID,
   experiment_id: FOURTH_EXPERIMENT_ID,
   runMode: FOURTH_EXPERIMENT_RUN_MODE,
+  modelVersion: EE04_FROZEN_SPEC.ensembleVersion,
+  model_version: EE04_FROZEN_SPEC.ensembleVersion,
   title: FOURTH_EXPERIMENT_TITLE,
   hypothesis: FOURTH_EXPERIMENT_HYPOTHESIS,
   sampleDefinition: FOURTH_EXPERIMENT_SAMPLE_DEFINITION,

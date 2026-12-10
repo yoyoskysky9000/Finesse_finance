@@ -31,6 +31,7 @@ import {
 import { ExperimentNotFoundError, getExperiment } from '../experiments/registry';
 import {
   EE04_FROZEN_SPEC,
+  extractNumericStrikeFromSnapshot,
   buildEe04SnapshotContext,
   buildSupersededAbstainedForecast,
   deriveEventFamilyId,
@@ -51,8 +52,10 @@ import {
   type PointInTimeHistoricalResolution,
 } from '../historical/index';
 import {
+  DEFAULT_SETTLEMENT_STALE_GRACE_HOURS,
   auditContractInLifecycle,
   conditionalTransitionActiveToSettlementPending,
+  flagContractSettlementStale,
   getContractLifecycleState,
   listContractsInLifecycleStates,
   recordContractSettlement,
@@ -92,6 +95,7 @@ export type Ee04CycleEventType =
   | 'END_OF_CYCLE_AUDIT'
   | 'DEGENERACY_BREAKER_TRIP'
   | 'SETTLEMENT_CORRECTED_DOWNSTREAM'
+  | 'SETTLEMENT_STALE'
   | 'PARTIAL_WRITE_VOIDED';
 
 const DEFAULT_EE04_ACTOR = 'eventedge_ee04_runner';
@@ -315,10 +319,11 @@ function getLatestMarketSnapshotMeta(
   readonly eventTicker: string;
   readonly closeTimeUtc: string | null;
   readonly expirationTimeUtc: string | null;
+  readonly expectedExpirationTimeUtc: string | null;
 } | null {
   const row = db
     .prepare(
-      `SELECT event_ticker, close_time_utc, expiration_time_utc
+      `SELECT event_ticker, close_time_utc, expiration_time_utc, raw_payload_json
        FROM market_snapshots
        WHERE market_ticker = ?
        ORDER BY captured_at DESC, rowid DESC
@@ -329,13 +334,32 @@ function getLatestMarketSnapshotMeta(
         event_ticker: string;
         close_time_utc: string | null;
         expiration_time_utc: string | null;
+        raw_payload_json: string | null;
       }
     | undefined;
   if (!row) return null;
+
+  let expectedExpirationTimeUtc: string | null = null;
+  if (typeof row.raw_payload_json === 'string' && row.raw_payload_json.length > 0) {
+    try {
+      const parsed = JSON.parse(row.raw_payload_json) as {
+        market?: Record<string, unknown> | null;
+      };
+      const rawExpected =
+        parsed?.market?.expected_expiration_time ?? parsed?.market?.expected_settlement_time;
+      if (typeof rawExpected === 'string' && Number.isFinite(Date.parse(rawExpected))) {
+        expectedExpirationTimeUtc = new Date(Date.parse(rawExpected)).toISOString();
+      }
+    } catch {
+      // Ignore malformed raw payload
+    }
+  }
+
   return {
     eventTicker: row.event_ticker,
     closeTimeUtc: row.close_time_utc,
     expirationTimeUtc: row.expiration_time_utc,
+    expectedExpirationTimeUtc,
   };
 }
 
@@ -514,6 +538,7 @@ export interface Ee04SettlementSweepResult {
   readonly settledBinaryMarkets: readonly string[];
   readonly voidedBeforeSettlementMarkets: readonly string[];
   readonly downstreamCorrectionFlaggedMarkets: readonly string[];
+  readonly staleSettlementFlaggedMarkets: readonly string[];
 }
 
 export type Ee04MarketOutcomeStatus =
@@ -695,6 +720,11 @@ function buildFixtureFetch(fixtures: Ee04CycleFixtures): typeof fetch {
  * - If a settlement row ALREADY exists and Kalshi later reports a different outcome:
  *   NEVER edits the immutable `settlements` row; appends a `SETTLEMENT_CORRECTED_DOWNSTREAM`
  *   record to `ee04_cycle_events`.
+ * - If a contract remains in `SETTLEMENT_PENDING` beyond its expected settlement window
+ *   (`expected_expiration_time` / `expiration_time_utc` / `close_time_utc` + settlement grace window,
+ *   defaulting to `DEFAULT_SETTLEMENT_STALE_GRACE_HOURS = 48h`): flags `SETTLEMENT_STALE` in
+ *   `contract_lifecycle_history` (flag only, NO state change) and logs `SETTLEMENT_STALE` in
+ *   `ee04_cycle_events`.
  */
 export async function runEe04SettlementSweep(
   db: DatabaseSync,
@@ -705,6 +735,8 @@ export async function runEe04SettlementSweep(
     readonly actor?: string;
     readonly clientOptions?: KalshiPublicClientOptions;
     readonly marketByTicker?: Readonly<Record<string, KalshiRawMarket>>;
+    /** Optional settlement grace window in hours (defaults to `DEFAULT_SETTLEMENT_STALE_GRACE_HOURS = 48`). */
+    readonly settlementGraceWindowHours?: number;
   }
 ): Promise<Ee04SettlementSweepResult> {
   const actor = params.actor?.trim() || DEFAULT_EE04_ACTOR;
@@ -712,11 +744,19 @@ export async function runEe04SettlementSweep(
   if (!Number.isFinite(asOfMs)) {
     throw new Error(`Invalid asOf timestamp "${params.asOf}".`);
   }
+  const graceWindowHours =
+    typeof params.settlementGraceWindowHours === 'number' &&
+    Number.isFinite(params.settlementGraceWindowHours) &&
+    params.settlementGraceWindowHours >= 0
+      ? params.settlementGraceWindowHours
+      : DEFAULT_SETTLEMENT_STALE_GRACE_HOURS;
+  const graceWindowMs = graceWindowHours * 60 * 60 * 1000;
 
   const advancedToSettlementPending: string[] = [];
   const settledBinaryMarkets: string[] = [];
   const voidedBeforeSettlementMarkets: string[] = [];
   const downstreamCorrectionFlaggedMarkets: string[] = [];
+  const staleSettlementFlaggedMarkets: string[] = [];
 
   const lookupMarket = async (ticker: string): Promise<KalshiRawMarket | null> => {
     if (params.marketByTicker && params.marketByTicker[ticker]) {
@@ -884,11 +924,97 @@ export async function runEe04SettlementSweep(
     }
   }
 
+  // 5c. Flag SETTLEMENT_STALE on any contract still SETTLEMENT_PENDING beyond its expected
+  //     settlement window (expected_expiration_time / expiration_time / close_time + grace window).
+  //     Flag only: contract remains in SETTLEMENT_PENDING (no state change).
+  const remainingPendingContracts = listContractsInLifecycleStates(db, ['SETTLEMENT_PENDING']);
+  for (const contract of remainingPendingContracts) {
+    const marketId = contract.marketId;
+    const meta = getLatestMarketSnapshotMeta(db, marketId);
+
+    const closeMs = meta?.closeTimeUtc ? Date.parse(meta.closeTimeUtc) : Number.NaN;
+    const expMs = meta?.expirationTimeUtc ? Date.parse(meta.expirationTimeUtc) : Number.NaN;
+    const expectedExpMs = meta?.expectedExpirationTimeUtc
+      ? Date.parse(meta.expectedExpirationTimeUtc)
+      : Number.NaN;
+
+    // Anchor: explicit expected_expiration_time/expected_settlement_time, else expiration_time_utc
+    // (when valid and >= close_time_utc or close_time_utc missing), else close_time_utc, else
+    // the timestamp the contract entered SETTLEMENT_PENDING.
+    let expectedAnchorMs = Number.NaN;
+    let anchorSource = 'transitioned_at';
+    if (Number.isFinite(expectedExpMs)) {
+      expectedAnchorMs = expectedExpMs;
+      anchorSource = 'expected_expiration_time';
+    } else if (Number.isFinite(expMs) && (!Number.isFinite(closeMs) || expMs >= closeMs)) {
+      expectedAnchorMs = expMs;
+      anchorSource = 'expiration_time_utc';
+    } else if (Number.isFinite(closeMs)) {
+      expectedAnchorMs = closeMs;
+      anchorSource = 'close_time_utc';
+    } else {
+      const enteredMs = Date.parse(contract.transitionedAt);
+      if (Number.isFinite(enteredMs)) {
+        expectedAnchorMs = enteredMs;
+        anchorSource = 'settlement_pending_entered_at';
+      }
+    }
+
+    if (!Number.isFinite(expectedAnchorMs)) {
+      continue;
+    }
+
+    const expectedDeadlineMs = expectedAnchorMs + graceWindowMs;
+    if (asOfMs > expectedDeadlineMs) {
+      const flagResult = flagContractSettlementStale(db, {
+        marketId,
+        actor,
+        ruleVersionId: contract.ruleVersionId,
+        flaggedAt: params.asOf,
+      });
+      if (flagResult) {
+        staleSettlementFlaggedMarkets.push(marketId);
+
+        const alreadyLogged = db
+          .prepare(
+            `SELECT 1 AS found
+             FROM ee04_cycle_events
+             WHERE experiment_id = ?
+               AND event_type = 'SETTLEMENT_STALE'
+               AND contract_id = ?
+             LIMIT 1`
+          )
+          .get(params.experimentId, marketId) as { found: number } | undefined;
+
+        if (!alreadyLogged) {
+          recordEe04CycleEvent(db, {
+            experimentId: params.experimentId,
+            cycleId: params.cycleId,
+            eventType: 'SETTLEMENT_STALE',
+            eventId: meta?.eventTicker ?? null,
+            contractId: marketId,
+            details: {
+              contractId: marketId,
+              lifecycleState: 'SETTLEMENT_PENDING',
+              anchorSource,
+              expectedAnchorUtc: new Date(expectedAnchorMs).toISOString(),
+              graceWindowHours,
+              expectedDeadlineUtc: new Date(expectedDeadlineMs).toISOString(),
+              observedAt: params.asOf,
+            },
+            recordedAt: params.asOf,
+          });
+        }
+      }
+    }
+  }
+
   return Object.freeze({
     advancedToSettlementPending: Object.freeze(advancedToSettlementPending),
     settledBinaryMarkets: Object.freeze(settledBinaryMarkets),
     voidedBeforeSettlementMarkets: Object.freeze(voidedBeforeSettlementMarkets),
     downstreamCorrectionFlaggedMarkets: Object.freeze(downstreamCorrectionFlaggedMarkets),
+    staleSettlementFlaggedMarkets: Object.freeze(staleSettlementFlaggedMarkets),
   });
 }
 
@@ -1270,22 +1396,33 @@ export async function runEe04Cycle(
     }
 
     // -----------------------------------------------------------------------
-    // Step (3): Snapshot freeze (immutable in-memory freeze & per-event ticker lists)
+    // Step (3): Snapshot freeze (immutable in-memory freeze, per-event ticker lists & strike sets)
     // -----------------------------------------------------------------------
     stepOrder.push('3_SNAPSHOT_FREEZE');
     const frozenSnapshotsByMarket = new Map<string, NormalizedMarketSnapshot>();
     const frozenEventTickersMap = new Map<string, Set<string>>();
+    const frozenEventStrikesByTickerMap = new Map<string, Map<string, number>>();
 
-    for (const snap of candidateSnapshots) {
+    const recordEventSnapshotMeta = (snap: NormalizedMarketSnapshot) => {
       const set = frozenEventTickersMap.get(snap.eventTicker) ?? new Set<string>();
       set.add(snap.marketTicker);
       frozenEventTickersMap.set(snap.eventTicker, set);
+
+      const strikeVal = extractNumericStrikeFromSnapshot(snap);
+      if (strikeVal !== null) {
+        const strikeMap =
+          frozenEventStrikesByTickerMap.get(snap.eventTicker) ?? new Map<string, number>();
+        strikeMap.set(snap.marketTicker, strikeVal);
+        frozenEventStrikesByTickerMap.set(snap.eventTicker, strikeMap);
+      }
+    };
+
+    for (const snap of candidateSnapshots) {
+      recordEventSnapshotMeta(snap);
     }
     for (const snap of enrichedScanned) {
       frozenSnapshotsByMarket.set(snap.marketTicker, snap);
-      const set = frozenEventTickersMap.get(snap.eventTicker) ?? new Set<string>();
-      set.add(snap.marketTicker);
-      frozenEventTickersMap.set(snap.eventTicker, set);
+      recordEventSnapshotMeta(snap);
     }
 
     const sortedFrozenEventTickers = new Map<string, readonly string[]>();
@@ -1293,6 +1430,14 @@ export async function runEe04Cycle(
       sortedFrozenEventTickers.set(
         evId,
         Object.freeze([...tickerSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)))
+      );
+    }
+
+    const sortedFrozenEventStrikes = new Map<string, readonly number[]>();
+    for (const [evId, strikeMap] of frozenEventStrikesByTickerMap.entries()) {
+      sortedFrozenEventStrikes.set(
+        evId,
+        Object.freeze([...strikeMap.values()].sort((a, b) => a - b))
       );
     }
 
@@ -1413,7 +1558,8 @@ export async function runEe04Cycle(
           snap,
           family,
           sortedFrozenEventTickers.get(eventId) ?? [marketId],
-          ruleVersionId
+          ruleVersionId,
+          sortedFrozenEventStrikes.get(eventId)
         );
 
         const baseEval = evaluateEe04BaseRate({
@@ -1466,6 +1612,7 @@ export async function runEe04Cycle(
           quantForecast: quantEval.record,
           ensembleForecast: ensembleEval.record,
           linearPredictor: quantEval.linearPredictor,
+          features: quantEval.features,
         });
 
         cycleOutcomesTemp.set(marketId, {
@@ -1490,20 +1637,21 @@ export async function runEe04Cycle(
 
       // Anti-degeneracy circuit breaker inside the SAME atomic transaction:
       // >= 3 markets in one event with full float-precision identical p_quant AND linearPredictor
+      // AND differing feature vectors (identical outputs from identical inputs are NOT voided).
       trippedDegeneracyGroups = detectQuantDegeneracyGroups(cycleQuantCandidates);
       const voidedByBreakerMarkets = new Set<string>();
 
       for (const group of trippedDegeneracyGroups) {
         const affectedMarketIds = group.members.map((m) => m.marketId);
         const detail =
-          `Anti-degeneracy circuit breaker tripped in event "${group.eventId}": ` +
-          `${group.members.length} markets produced identical p_quant=${group.probability} ` +
-          `and identical linearPredictor=${group.linearPredictor}.`;
+          `Anti-degeneracy circuit breaker (DEGENERATE_CONSTANT) tripped in event "${group.eventId}": ` +
+          `${group.members.length} markets with differing feature vectors produced identical ` +
+          `p_quant=${group.probability} and identical linearPredictor=${group.linearPredictor}.`;
 
         for (const member of group.members) {
           const voidedQuant = buildSupersededAbstainedForecast({
             original: member.quantForecast,
-            reasonCode: 'QUANT_DEGENERACY_BREAKER_TRIPPED',
+            reasonCode: 'DEGENERATE_CONSTANT',
             reasonDetail: detail,
             supersededAt: asOf,
             extraFeatureMetadata: {
@@ -1518,8 +1666,8 @@ export async function runEe04Cycle(
           if (member.ensembleForecast) {
             const voidedEnsemble = buildSupersededAbstainedForecast({
               original: member.ensembleForecast,
-              reasonCode: 'QUANT_DEGENERACY_BREAKER_TRIPPED',
-              reasonDetail: `Cascaded void from degenerate p_quant: ${detail}`,
+              reasonCode: 'DEGENERATE_CONSTANT',
+              reasonDetail: `Cascaded void from degenerate p_quant (DEGENERATE_CONSTANT): ${detail}`,
               supersededAt: asOf,
               extraFeatureMetadata: {
                 cycleId,
@@ -1540,6 +1688,7 @@ export async function runEe04Cycle(
           eventId: group.eventId,
           details: {
             eventId: group.eventId,
+            voidReason: 'DEGENERATE_CONSTANT',
             marketIds: affectedMarketIds,
             marketCount: group.members.length,
             probability: group.probability,
@@ -1564,7 +1713,7 @@ export async function runEe04Cycle(
               eventFamilyId: item.family,
               lifecycleState: getContractLifecycleState(db, marketId),
               status: 'DEGENERACY_VOIDED',
-              reasonCodes: Object.freeze(['QUANT_DEGENERACY_BREAKER_TRIPPED']),
+              reasonCodes: Object.freeze(['DEGENERATE_CONSTANT']),
               pBaseStatus: item.pBase.status,
               pQuantStatus: 'ABSTAINED',
               pEnsembleStatus: 'ABSTAINED',

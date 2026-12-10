@@ -17,7 +17,7 @@ import type {
 } from './types';
 
 /**
- * Frozen constants for experiment `EE-V1-BASERATE-04` ("EE-04").
+ * Frozen constants for experiment `EE-V1-BASERATE-04` ("EE-04"), design §11 / §5.2.
  * Every threshold, weight, and bound below is frozen by specification.
  */
 export const EE04_FROZEN_SPEC = Object.freeze({
@@ -25,21 +25,22 @@ export const EE04_FROZEN_SPEC = Object.freeze({
   runMode: 'OBSERVE' as const,
   baseRateVersion: 'ee04-laplace-pit-v1' as const,
   quantModelVersion: 'ee04-fixed-logistic-v1' as const,
-  ensembleVersion: 'ee04-equal-weight-strict-v1' as const,
+  ensembleVersion: 'ee-ensemble-v1.1.0' as const,
   termMinSampleSize: 8 as const,
   familyMinSampleSize: 20 as const,
   laplaceAlpha: 1 as const,
   laplaceBeta: 1 as const,
-  quantIntercept: -0.2 as const,
+  quantTermMinSampleSize: 4 as const,
+  quantIntercept: -1.0 as const,
   quantWeights: Object.freeze({
     z1TermYesFreq: 1.6 as const,
-    z2FamilyYesRate: 0.9 as const,
+    z2FamilyYesRate: 0.8 as const,
     z3StrikeRank: -0.6 as const,
-    z4DaysToClosePer10Days: 0.35 as const,
-    z5SeriesRecurrence: 0.25 as const,
+    z4DaysToCloseScaled: 0.5 as const,
+    z5SeriesRecurrence: 0.3 as const,
   }),
-  quantDaysToCloseCap: 60 as const,
-  quantDaysToCloseScale: 10 as const,
+  quantDaysToCloseCapDays: 45 as const,
+  quantSeriesRecurrenceCap: 10 as const,
   quantProbabilityMin: 0.08 as const,
   quantProbabilityMax: 0.92 as const,
   ensembleBaseWeight: 0.5 as const,
@@ -62,8 +63,10 @@ export interface Ee04MarketSnapshotContext {
   readonly dataSnapshotId: string;
   /** Ascending lexicographically sorted market tickers belonging to the same frozen event snapshot. */
   readonly frozenEventMarketTickers: readonly string[];
-  /** Optional explicit recurrence indicator parsed from the frozen series/event metadata. */
-  readonly seriesRecurrenceFromSnapshot?: boolean;
+  /** Numeric strike value of this market extracted from the frozen snapshot (`null` / `undefined` for non-strike markets). */
+  readonly strikeValue?: number | null;
+  /** All finite numeric strike values belonging to strike markets in the same frozen event snapshot. */
+  readonly frozenEventStrikeValues?: readonly number[];
 }
 
 export interface Ee04BaseRateEvaluation {
@@ -73,13 +76,21 @@ export interface Ee04BaseRateEvaluation {
   readonly positiveCount: number;
 }
 
+export type Ee04Z3Method = 'STRIKE_PERCENTILE' | 'TICKER_LEXICOGRAPHIC_PERCENTILE';
+
 export interface Ee04QuantFeatures {
   readonly z1TermYesFreq: number;
   readonly z2FamilyYesRate: number;
   readonly z3StrikeRank: number;
-  readonly z4DaysToCloseCapped: number;
-  readonly z5SeriesRecurrence: 0 | 1;
+  readonly z3Method: Ee04Z3Method;
+  /** Scaled days-to-close in [0, 1]: `min(daysToClose, 45) / 45`. */
+  readonly z4DaysToCloseScaled: number;
+  /** Series recurrence fraction in [0, 1]: `min(seriesOccurrences, 10) / 10`. */
+  readonly z5SeriesRecurrence: number;
   readonly rawDaysToClose: number;
+  readonly cappedDaysToClose: number;
+  readonly seriesOccurrences: number;
+  readonly strikeValue: number | null;
   readonly strikeRankIndex: number;
   readonly eventMarketCount: number;
   readonly termSampleCount: number;
@@ -111,6 +122,14 @@ export interface QuantDegeneracyCandidate {
   readonly quantForecast: ForecastRecord;
   readonly ensembleForecast: ForecastRecord | null;
   readonly linearPredictor: number | null;
+  readonly features?: Pick<
+    Ee04QuantFeatures,
+    | 'z1TermYesFreq'
+    | 'z2FamilyYesRate'
+    | 'z3StrikeRank'
+    | 'z4DaysToCloseScaled'
+    | 'z5SeriesRecurrence'
+  > | null;
 }
 
 export interface QuantDegeneracyGroup {
@@ -187,17 +206,67 @@ function extractRawMarketAndEventFromSnapshot(snapshot: Ee04PriceBlindSnapshotLi
   }
 }
 
+function parseFiniteStrikeNumber(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.length > 0 && /^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isFinite(parsed)) {
+        return parsed;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Extracts a numeric strike value from a strictly price-blind frozen market snapshot,
+ * or returns `null` if the market is a non-strike market (e.g. mention or categorical).
+ * Inspects `floor_strike`, `cap_strike`, `strike_value`, `strike`, and `functional_strike`.
+ */
+export function extractNumericStrikeFromSnapshot(
+  snapshot: Ee04PriceBlindSnapshotLike
+): number | null {
+  const { market } = extractRawMarketAndEventFromSnapshot(snapshot);
+  if (!market) return null;
+
+  const floorStrike = parseFiniteStrikeNumber(market.floor_strike);
+  const capStrike = parseFiniteStrikeNumber(market.cap_strike);
+  if (floorStrike !== null && capStrike !== null) {
+    return (floorStrike + capStrike) / 2;
+  }
+  if (floorStrike !== null) {
+    return floorStrike;
+  }
+  if (capStrike !== null) {
+    return capStrike;
+  }
+
+  for (const field of [market.strike_value, market.strike, market.functional_strike]) {
+    const num = parseFiniteStrikeNumber(field);
+    if (num !== null) {
+      return num;
+    }
+  }
+  return null;
+}
+
 /**
  * Derives the strictly price-blind EE-04 context for a single frozen market snapshot
- * plus the ascending lexicographic list of all tickers in the same frozen event snapshot.
+ * plus the ascending lexicographic list of all tickers (and optional numeric strike set)
+ * in the same frozen event snapshot.
  */
 export function buildEe04SnapshotContext(
   snapshot: Ee04PriceBlindSnapshotLike,
   family: string,
   frozenEventMarketTickers: readonly string[],
-  ruleVersionId: string | null
+  ruleVersionId: string | null,
+  frozenEventStrikeValues?: readonly number[]
 ): Ee04MarketSnapshotContext {
-  const { market, event } = extractRawMarketAndEventFromSnapshot(snapshot);
+  const { market } = extractRawMarketAndEventFromSnapshot(snapshot);
   const customStrike =
     market?.custom_strike && typeof market.custom_strike === 'object'
       ? (market.custom_strike as Record<string, unknown>)
@@ -227,17 +296,17 @@ export function buildEe04SnapshotContext(
     new Set(frozenEventMarketTickers.map((t) => t.trim()).filter((t) => t.length > 0))
   ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
-  const seriesFrequency =
-    typeof event?.frequency === 'string'
-      ? event.frequency.trim().toLowerCase()
-      : typeof market?.frequency === 'string'
-        ? market.frequency.trim().toLowerCase()
-        : '';
-  const seriesRecurrenceFromSnapshot =
-    seriesFrequency.length > 0 &&
-    seriesFrequency !== 'one_off' &&
-    seriesFrequency !== 'once' &&
-    seriesFrequency !== 'none';
+  const strikeValue = extractNumericStrikeFromSnapshot(snapshot);
+  const normalizedEventStrikes =
+    Array.isArray(frozenEventStrikeValues) && frozenEventStrikeValues.length > 0
+      ? Object.freeze(
+          frozenEventStrikeValues
+            .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+            .sort((a, b) => a - b)
+        )
+      : strikeValue !== null
+        ? Object.freeze([strikeValue])
+        : undefined;
 
   return Object.freeze({
     marketId: snapshot.marketTicker,
@@ -250,7 +319,10 @@ export function buildEe04SnapshotContext(
     ruleVersionId,
     dataSnapshotId: snapshot.snapshotId,
     frozenEventMarketTickers: Object.freeze(sortedEventTickers),
-    seriesRecurrenceFromSnapshot,
+    strikeValue,
+    ...(normalizedEventStrikes !== undefined
+      ? { frozenEventStrikeValues: normalizedEventStrikes }
+      : {}),
   });
 }
 
@@ -421,8 +493,16 @@ export function evaluateEe04BaseRate(params: {
 }
 
 /**
- * Computes the 5 strictly price-blind EE-04 quant features from the frozen market snapshot
- * and point-in-time historical outcomes ONLY (never from live quotes).
+ * Computes the 5 strictly price-blind EE-04 quant features (design §11 / §5.2) from the frozen
+ * market snapshot and point-in-time historical outcomes ONLY (never from live quotes):
+ *   - z1: term historical YES frequency at family+term level (requires n >= 4; else MISSING_FEATURE)
+ *   - z2: family YES rate
+ *   - z3: percentile within the event using convention `rank / (count - 1)` (0 = lowest, 1 = highest,
+ *         0.5 when count === 1):
+ *         - For strike markets (`strikeValue != null`): numerical strike percentile within the event's strike set.
+ *         - For non-strike markets: ascending lexicographic ticker index percentile from the frozen snapshot.
+ *   - z4: `min(daysToClose, 45) / 45` (scaled 0..1)
+ *   - z5: `min(seriesOccurrences, 10) / 10` (recurrence fraction 0..1)
  */
 export function computeEe04QuantFeatures(params: {
   readonly context: Ee04MarketSnapshotContext;
@@ -434,11 +514,11 @@ export function computeEe04QuantFeatures(params: {
   const { context, historical, forecastTimestamp } = params;
   const missing: string[] = [];
 
-  // z1: term historical YES frequency (family+term level; missing -> whole quant stage abstains)
+  // z1: term historical YES frequency (family+term level; requires n >= 4, else MISSING_FEATURE)
   const termBucket = context.termKey !== null ? historical.byTermKey.get(context.termKey) : undefined;
   const nTerm = termBucket?.n ?? 0;
   const kTerm = termBucket?.k ?? 0;
-  if (context.termKey === null || nTerm <= 0) {
+  if (context.termKey === null || nTerm < EE04_FROZEN_SPEC.quantTermMinSampleSize) {
     missing.push('z1_term_historical_yes_frequency');
   }
 
@@ -449,16 +529,54 @@ export function computeEe04QuantFeatures(params: {
     missing.push('z2_family_yes_rate');
   }
 
-  // z3: strike rank within event using ascending lexicographic ticker order from frozen snapshot
-  const sortedTickers = [...context.frozenEventMarketTickers].sort((a, b) =>
-    a < b ? -1 : a > b ? 1 : 0
-  );
-  const rankIndex = sortedTickers.indexOf(context.marketId);
-  if (rankIndex < 0 || sortedTickers.length === 0) {
-    missing.push('z3_event_strike_rank');
+  // z3: percentile using rank / (count - 1) convention (0 = lowest, 1 = highest, 0.5 when count === 1).
+  // Strike markets use numerical strike percentile within the event's strike set;
+  // non-strike markets use ascending lexicographic ticker index percentile from the frozen snapshot.
+  const hasNumericStrike =
+    typeof context.strikeValue === 'number' && Number.isFinite(context.strikeValue);
+
+  let z3StrikeRank = 0.5;
+  let z3Method: Ee04Z3Method = 'TICKER_LEXICOGRAPHIC_PERCENTILE';
+  let strikeRankIndex = 0;
+  let eventMarketCount = 0;
+
+  if (hasNumericStrike) {
+    const strikeVal = context.strikeValue as number;
+    const rawEventStrikes =
+      Array.isArray(context.frozenEventStrikeValues) && context.frozenEventStrikeValues.length > 0
+        ? context.frozenEventStrikeValues.filter(
+            (v): v is number => typeof v === 'number' && Number.isFinite(v)
+          )
+        : [strikeVal];
+    const sortedStrikes = [...rawEventStrikes].sort((a, b) => a - b);
+    const firstIndex = sortedStrikes.indexOf(strikeVal);
+    const lastIndex = sortedStrikes.lastIndexOf(strikeVal);
+    if (firstIndex < 0 || sortedStrikes.length === 0) {
+      missing.push('z3_event_strike_rank');
+    } else {
+      const effectiveRank = (firstIndex + lastIndex) / 2;
+      strikeRankIndex = effectiveRank;
+      eventMarketCount = sortedStrikes.length;
+      z3StrikeRank =
+        sortedStrikes.length > 1 ? effectiveRank / (sortedStrikes.length - 1) : 0.5;
+      z3Method = 'STRIKE_PERCENTILE';
+    }
+  } else {
+    const sortedTickers = [...context.frozenEventMarketTickers].sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0
+    );
+    const rankIndex = sortedTickers.indexOf(context.marketId);
+    if (rankIndex < 0 || sortedTickers.length === 0) {
+      missing.push('z3_event_strike_rank');
+    } else {
+      strikeRankIndex = rankIndex;
+      eventMarketCount = sortedTickers.length;
+      z3StrikeRank = sortedTickers.length > 1 ? rankIndex / (sortedTickers.length - 1) : 0.5;
+      z3Method = 'TICKER_LEXICOGRAPHIC_PERCENTILE';
+    }
   }
 
-  // z4: days-to-close capped at 60
+  // z4: min(daysToClose, 45) / 45 (scaled 0..1)
   const forecastMs = Date.parse(forecastTimestamp);
   const closeIso = context.closeTimeUtc ?? context.expirationTimeUtc;
   const closeMs = closeIso ? Date.parse(closeIso) : Number.NaN;
@@ -476,11 +594,13 @@ export function computeEe04QuantFeatures(params: {
 
   const z1TermYesFreq = kTerm / nTerm;
   const z2FamilyYesRate = kFamily / nFamily;
-  const z3StrikeRank = sortedTickers.length > 1 ? rankIndex / (sortedTickers.length - 1) : 0;
   const rawDaysToClose = Math.max(0, (closeMs - forecastMs) / 86_400_000);
-  const z4DaysToCloseCapped = Math.min(EE04_FROZEN_SPEC.quantDaysToCloseCap, rawDaysToClose);
-  const z5SeriesRecurrence: 0 | 1 =
-    context.seriesRecurrenceFromSnapshot === true || historical.distinctEventCount >= 1 ? 1 : 0;
+  const cappedDaysToClose = Math.min(EE04_FROZEN_SPEC.quantDaysToCloseCapDays, rawDaysToClose);
+  const z4DaysToCloseScaled = cappedDaysToClose / EE04_FROZEN_SPEC.quantDaysToCloseCapDays;
+  const seriesOccurrences = historical.distinctEventCount;
+  const z5SeriesRecurrence =
+    Math.min(seriesOccurrences, EE04_FROZEN_SPEC.quantSeriesRecurrenceCap) /
+    EE04_FROZEN_SPEC.quantSeriesRecurrenceCap;
 
   return Object.freeze({
     ok: true as const,
@@ -488,11 +608,15 @@ export function computeEe04QuantFeatures(params: {
       z1TermYesFreq,
       z2FamilyYesRate,
       z3StrikeRank,
-      z4DaysToCloseCapped,
+      z3Method,
+      z4DaysToCloseScaled,
       z5SeriesRecurrence,
       rawDaysToClose,
-      strikeRankIndex: rankIndex,
-      eventMarketCount: sortedTickers.length,
+      cappedDaysToClose,
+      seriesOccurrences,
+      strikeValue: hasNumericStrike ? (context.strikeValue as number) : null,
+      strikeRankIndex,
+      eventMarketCount,
       termSampleCount: nTerm,
       termPositiveCount: kTerm,
       familySampleCount: nFamily,
@@ -502,11 +626,14 @@ export function computeEe04QuantFeatures(params: {
 }
 
 /**
- * EE-04 Quant stage (`p_quant`):
- * Fixed logistic model over the 5 frozen price-blind features:
- *   eta = -0.2 + 1.6*z1 + 0.9*z2 - 0.6*z3 + 0.35*(z4/10) + 0.25*z5
- *   p_quant = clamp(sigmoid(eta), 0.08, 0.92)
- * If z1 (or any required feature) is missing -> ABSTAINED with reason `MISSING_FEATURE`.
+ * EE-04 Quant stage (`p_quant`), design §11 / §5.2:
+ * Fixed logistic model over the 5 frozen price-blind features (all scaled in [0, 1]):
+ *   eta = -1.00 + 1.60*z1 + 0.80*z2 - 0.60*z3 + 0.50*z4 + 0.30*z5
+ *   where z4 = min(daysToClose, 45) / 45 and z5 = min(seriesOccurrences, 10) / 10.
+ * Attainable raw probability range is [0.168, 0.900] (sigmoid(-1.60) to sigmoid(2.20));
+ * hard-cap guard [0.08, 0.92] is retained as a safety bound.
+ * If z1 (requires n >= 4 at family+term level) or any required feature is missing ->
+ * ABSTAINED with reason `MISSING_FEATURE`.
  */
 export function evaluateEe04Quant(params: {
   readonly experimentId?: string;
@@ -592,7 +719,7 @@ export function evaluateEe04Quant(params: {
     w.z1TermYesFreq * f.z1TermYesFreq +
     w.z2FamilyYesRate * f.z2FamilyYesRate +
     w.z3StrikeRank * f.z3StrikeRank +
-    w.z4DaysToClosePer10Days * (f.z4DaysToCloseCapped / EE04_FROZEN_SPEC.quantDaysToCloseScale) +
+    w.z4DaysToCloseScaled * f.z4DaysToCloseScaled +
     w.z5SeriesRecurrence * f.z5SeriesRecurrence;
 
   const rawLogisticProbability = 1 / (1 + Math.exp(-linearPredictor));
@@ -630,9 +757,13 @@ export function evaluateEe04Quant(params: {
       z1: f.z1TermYesFreq,
       z2: f.z2FamilyYesRate,
       z3: f.z3StrikeRank,
-      z4: f.z4DaysToCloseCapped,
+      z3Method: f.z3Method,
+      z4: f.z4DaysToCloseScaled,
       z5: f.z5SeriesRecurrence,
       rawDaysToClose: f.rawDaysToClose,
+      cappedDaysToClose: f.cappedDaysToClose,
+      seriesOccurrences: f.seriesOccurrences,
+      strikeValue: f.strikeValue,
       strikeRankIndex: f.strikeRankIndex,
       eventMarketCount: f.eventMarketCount,
       linearPredictor,
@@ -661,7 +792,9 @@ export function evaluateEe04Quant(params: {
  * EE-04 Ensemble stage (`p_ensemble`):
  * - `p_ensemble = 0.5 * p_base + 0.5 * p_quant` ONLY when BOTH stage rows are `FORECAST`
  *   with non-null finite probabilities.
- * - Otherwise `ABSTAINED` with `probability = null` carrying the failing stage reason(s).
+ * - When exactly one stage abstains: `ABSTAINED` with reason `SINGLE_STAGE_NO_ENSEMBLE`.
+ * - When both stages abstain: `ABSTAINED` with reason `BOTH_STAGES_ABSTAINED`.
+ * - Stage rows keep their own abstention reasons.
  * - ZERO passthrough branch (`singleStageFallback` is ALWAYS `false`).
  */
 export function evaluateEe04Ensemble(params: {
@@ -698,40 +831,27 @@ export function evaluateEe04Ensemble(params: {
   const componentForecastIds = Object.freeze([pBase.forecastId, pQuant.forecastId]);
 
   if (!baseOk || !quantOk) {
-    const reasons: ForecastAbstentionReason[] = [];
-    const seen = new Set<string>();
-    const addReason = (r: ForecastAbstentionReason) => {
-      const k = `${r.code}|${r.detail}`;
-      if (!seen.has(k)) {
-        seen.add(k);
-        reasons.push(r);
-      }
-    };
+    const bothAbstained = !baseOk && !quantOk;
+    const baseReasonCodes = pBase.abstentionReasons.map((r) => r.code).join(',') || pBase.status;
+    const quantReasonCodes = pQuant.abstentionReasons.map((r) => r.code).join(',') || pQuant.status;
 
-    if (!baseOk) {
-      if (pBase.abstentionReasons.length > 0) {
-        for (const r of pBase.abstentionReasons) addReason(r);
-      } else {
-        addReason(
-          Object.freeze({
-            code: 'MISSING_REFERENCE_CLASS' as const,
-            detail: `p_base stage did not produce a numeric FORECAST (status=${pBase.status}).`,
-          })
-        );
-      }
-    }
-    if (!quantOk) {
-      if (pQuant.abstentionReasons.length > 0) {
-        for (const r of pQuant.abstentionReasons) addReason(r);
-      } else {
-        addReason(
-          Object.freeze({
-            code: 'MISSING_FEATURE' as const,
-            detail: `p_quant stage did not produce a numeric FORECAST (status=${pQuant.status}).`,
-          })
-        );
-      }
-    }
+    const reasons: ForecastAbstentionReason[] = [
+      Object.freeze(
+        bothAbstained
+          ? {
+              code: 'BOTH_STAGES_ABSTAINED' as const,
+              detail:
+                `Both stages abstained (p_base=${baseReasonCodes}, p_quant=${quantReasonCodes}); ` +
+                'strict two-stage EE-04 ensemble abstained with probability=null.',
+            }
+          : {
+              code: 'SINGLE_STAGE_NO_ENSEMBLE' as const,
+              detail: baseOk
+                ? `Only p_base produced FORECAST while p_quant abstained (${quantReasonCodes}); strict two-stage EE-04 forbids single-stage passthrough.`
+                : `Only p_quant produced FORECAST while p_base abstained (${baseReasonCodes}); strict two-stage EE-04 forbids single-stage passthrough.`,
+            }
+      ),
+    ];
 
     const availableStages: Array<'p_base' | 'p_quant'> = [];
     if (baseOk) availableStages.push('p_base');
@@ -746,8 +866,9 @@ export function evaluateEe04Ensemble(params: {
       effectiveWeights: Object.freeze({ p_base: 0, p_quant: 0 }),
       availableStages: Object.freeze(availableStages),
       singleStageFallback: false,
-      combinationNote:
-        'EE-04 strict two-stage ensemble abstained because both p_base and p_quant must be FORECAST with non-null probabilities (no passthrough branch).',
+      combinationNote: bothAbstained
+        ? 'BOTH_STAGES_ABSTAINED: both p_base and p_quant abstained; no ensemble forecast emitted.'
+        : 'SINGLE_STAGE_NO_ENSEMBLE: only one stage produced FORECAST; strict two-stage EE-04 forbids single-stage passthrough.',
     });
 
     const record: ForecastRecord = Object.freeze({
@@ -777,6 +898,8 @@ export function evaluateEe04Ensemble(params: {
       featureMetadata: Object.freeze({
         baseStatus: pBase.status,
         quantStatus: pQuant.status,
+        baseReasonCodes: pBase.abstentionReasons.map((r) => r.code),
+        quantReasonCodes: pQuant.abstentionReasons.map((r) => r.code),
       }),
       forecastTimestamp,
       supersedesForecastId: null,
@@ -864,11 +987,44 @@ export function evaluateEe04MarketStages(params: {
   return Object.freeze({ pBase, pQuant, pEnsemble });
 }
 
+function featureVectorBitKey(candidate: QuantDegeneracyCandidate): string | null {
+  const fm = candidate.quantForecast.featureMetadata;
+  const z1 =
+    candidate.features?.z1TermYesFreq ?? (typeof fm?.z1 === 'number' ? fm.z1 : null);
+  const z2 =
+    candidate.features?.z2FamilyYesRate ?? (typeof fm?.z2 === 'number' ? fm.z2 : null);
+  const z3 =
+    candidate.features?.z3StrikeRank ?? (typeof fm?.z3 === 'number' ? fm.z3 : null);
+  const z4 =
+    candidate.features?.z4DaysToCloseScaled ?? (typeof fm?.z4 === 'number' ? fm.z4 : null);
+  const z5 =
+    candidate.features?.z5SeriesRecurrence ?? (typeof fm?.z5 === 'number' ? fm.z5 : null);
+
+  if (
+    z1 === null ||
+    z2 === null ||
+    z3 === null ||
+    z4 === null ||
+    z5 === null ||
+    !Number.isFinite(z1) ||
+    !Number.isFinite(z2) ||
+    !Number.isFinite(z3) ||
+    !Number.isFinite(z4) ||
+    !Number.isFinite(z5)
+  ) {
+    return null;
+  }
+
+  return `${float64BitKey(z1)}|${float64BitKey(z2)}|${float64BitKey(z3)}|${float64BitKey(z4)}|${float64BitKey(z5)}`;
+}
+
 /**
  * Anti-degeneracy circuit breaker detector:
- * Finds any group of `>= 3` markets in the same `event_id` that produced:
+ * Trips ONLY when `>= 3` markets in the same `event_id` produce:
  *   1. `p_quant` identical to FULL IEEE-754 float64 bit precision, AND
- *   2. linear predictors identical to FULL IEEE-754 float64 bit precision.
+ *   2. linear predictors identical to FULL IEEE-754 float64 bit precision, AND
+ *   3. their feature vectors DIFFER from each other (identical outputs from identical inputs
+ *      are NOT degeneracy and are never voided).
  */
 export function detectQuantDegeneracyGroups(
   candidates: readonly QuantDegeneracyCandidate[]
@@ -880,6 +1036,7 @@ export function detectQuantDegeneracyGroups(
       probability: number;
       linearPredictor: number;
       members: QuantDegeneracyCandidate[];
+      distinctFeatureVectorKeys: Set<string>;
     }
   >();
 
@@ -898,23 +1055,35 @@ export function detectQuantDegeneracyGroups(
       continue;
     }
 
+    const featureKey = featureVectorBitKey(c);
     const key = `${c.eventId}|${float64BitKey(prob)}|${float64BitKey(eta)}`;
     const existing = groups.get(key);
     if (existing) {
       existing.members.push(c);
+      if (featureKey !== null) {
+        existing.distinctFeatureVectorKeys.add(featureKey);
+      }
     } else {
+      const distinctFeatureVectorKeys = new Set<string>();
+      if (featureKey !== null) {
+        distinctFeatureVectorKeys.add(featureKey);
+      }
       groups.set(key, {
         eventId: c.eventId,
         probability: prob,
         linearPredictor: eta,
         members: [c],
+        distinctFeatureVectorKeys,
       });
     }
   }
 
   const tripped: QuantDegeneracyGroup[] = [];
   for (const g of groups.values()) {
-    if (g.members.length >= EE04_FROZEN_SPEC.degeneracyMinMarketsPerEvent) {
+    if (
+      g.members.length >= EE04_FROZEN_SPEC.degeneracyMinMarketsPerEvent &&
+      g.distinctFeatureVectorKeys.size >= 2
+    ) {
       tripped.push(
         Object.freeze({
           eventId: g.eventId,
@@ -932,11 +1101,17 @@ export function detectQuantDegeneracyGroups(
 
 /**
  * Constructs an append-only superseding `ABSTAINED` forecast row (pointing `supersedesForecastId`
- * at the original row) for voiding a degenerate `p_quant` or cascading the void to `p_ensemble`.
+ * at the original row) for voiding a degenerate `p_quant` (`DEGENERATE_CONSTANT`) or cascading
+ * the void to `p_ensemble`.
  */
 export function buildSupersededAbstainedForecast(params: {
   readonly original: ForecastRecord;
-  readonly reasonCode: 'QUANT_DEGENERACY_BREAKER_TRIPPED' | 'MISSING_FEATURE' | 'MISSING_REFERENCE_CLASS';
+  readonly reasonCode:
+    | 'DEGENERATE_CONSTANT'
+    | 'MISSING_FEATURE'
+    | 'MISSING_REFERENCE_CLASS'
+    | 'SINGLE_STAGE_NO_ENSEMBLE'
+    | 'BOTH_STAGES_ABSTAINED';
   readonly reasonDetail: string;
   readonly supersededAt: string;
   readonly extraFeatureMetadata?: Readonly<Record<string, unknown>>;

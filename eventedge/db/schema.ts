@@ -906,6 +906,7 @@ const V9_EE04_EXPERIMENT_STATEMENTS: readonly string[] = [
         'END_OF_CYCLE_AUDIT',
         'DEGENERACY_BREAKER_TRIP',
         'SETTLEMENT_CORRECTED_DOWNSTREAM',
+        'SETTLEMENT_STALE',
         'PARTIAL_WRITE_VOIDED'
       )
     ),
