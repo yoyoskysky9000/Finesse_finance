@@ -30,7 +30,8 @@ import {
   resolvePointInTimeHistoricalOutcomes,
 } from '../historical/index';
 import {
-  DEFAULT_SETTLEMENT_STALE_GRACE_HOURS,
+  DEFAULT_SETTLEMENT_STALE_HOURS_AFTER_CLOSE,
+  DEFAULT_SETTLEMENT_STALE_MS_AFTER_CLOSE,
   SETTLEMENT_STALE_REASON,
   auditContractInLifecycle,
   conditionalTransitionActiveToSettlementPending,
@@ -1453,15 +1454,19 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
       assert.equal(parsedFlag.originalOutcome, 'YES');
       assert.equal(parsedFlag.kalshiReportedOutcome, 'NO');
 
-      // (f) SETTLEMENT_STALE flag: contract still SETTLEMENT_PENDING past expected settlement window
-      //     (expiration_time_utc + DEFAULT_SETTLEMENT_STALE_GRACE_HOURS = 48h) gets flagged
-      //     SETTLEMENT_STALE in contract_lifecycle_history & ee04_cycle_events (flag only, no state change)
-      assert.equal(DEFAULT_SETTLEMENT_STALE_GRACE_HOURS, 48);
+      // (f) SETTLEMENT_STALE flag (frozen design §8.1): contract still SETTLEMENT_PENDING
+      //     at or after 7 days (168h) past its close_time (`now >= close_time + 168h`) gets
+      //     flagged SETTLEMENT_STALE in contract_lifecycle_history & ee04_cycle_events
+      //     (flag only, no state change, idempotent). Anchored on close_time, NOT expiration_time.
+      assert.equal(DEFAULT_SETTLEMENT_STALE_HOURS_AFTER_CLOSE, 168);
+      assert.equal(DEFAULT_SETTLEMENT_STALE_MS_AFTER_CLOSE, 7 * 24 * 60 * 60 * 1000);
       const mStale = makeClearKalshiMarket({
         ticker: 'KXEARNINGSMENTIONAAPL-26DEC10-STALE',
         event_ticker: 'KXEARNINGSMENTIONAAPL-26DEC10',
         close_time: '2026-12-10T22:00:00.000Z',
-        expiration_time: '2026-12-11T00:00:00.000Z',
+        // Deliberately set expiration_time > 4 days after close_time so close_time + 7d
+        // (2026-12-17T22:00:00Z) precedes expiration_time + 7d (2026-12-22T00:00:00Z).
+        expiration_time: '2026-12-15T00:00:00.000Z',
       });
       approveContractInDb(db, mStale, '2026-12-09T12:00:00.000Z');
       transitionContractLifecycle(db, {
@@ -1472,29 +1477,31 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
         transitionedAt: '2026-12-09T12:05:00.000Z',
       });
 
-      // Within grace window (asOf = expiration + 24h = 2026-12-12T00:00:00Z): advances to SETTLEMENT_PENDING, NOT stale
-      const sweepInWindow = await runEe04SettlementSweep(db, {
+      // Less than 7 days after close (close_time + 167h 59m 59s = 2026-12-17T21:59:59Z):
+      // advances to SETTLEMENT_PENDING, NOT flagged stale.
+      const sweepBeforeSevenDays = await runEe04SettlementSweep(db, {
         experimentId: FOURTH_EXPERIMENT_ID,
         cycleId: 'cyc_stale_1',
-        asOf: '2026-12-12T00:00:00.000Z',
+        asOf: '2026-12-17T21:59:59.000Z',
         marketByTicker: {
           [mStale.ticker]: { ...mStale, status: 'closed', result: '' },
         },
       });
       assert.equal(getContractLifecycleState(db, mStale.ticker), 'SETTLEMENT_PENDING');
-      assert.deepEqual(sweepInWindow.staleSettlementFlaggedMarkets, []);
+      assert.deepEqual(sweepBeforeSevenDays.staleSettlementFlaggedMarkets, []);
       assert.equal(isContractFlaggedSettlementStale(db, mStale.ticker), false);
 
-      // Past grace window (asOf = expiration + 49h = 2026-12-13T01:00:00Z): flagged SETTLEMENT_STALE, state STILL SETTLEMENT_PENDING
-      const sweepStale = await runEe04SettlementSweep(db, {
+      // Exactly 7 days (168h) after close (asOf = close_time + 168h = 2026-12-17T22:00:00Z,
+      // still well before expiration_time + 168h): flagged SETTLEMENT_STALE, state STILL SETTLEMENT_PENDING.
+      const sweepAtSevenDays = await runEe04SettlementSweep(db, {
         experimentId: FOURTH_EXPERIMENT_ID,
         cycleId: 'cyc_stale_2',
-        asOf: '2026-12-13T01:00:00.000Z',
+        asOf: '2026-12-17T22:00:00.000Z',
         marketByTicker: {
           [mStale.ticker]: { ...mStale, status: 'closed', result: '' },
         },
       });
-      assert.deepEqual(sweepStale.staleSettlementFlaggedMarkets, [mStale.ticker]);
+      assert.deepEqual(sweepAtSevenDays.staleSettlementFlaggedMarkets, [mStale.ticker]);
       assert.equal(
         getContractLifecycleState(db, mStale.ticker),
         'SETTLEMENT_PENDING',
@@ -1508,15 +1515,52 @@ describe('EE-V1-BASERATE-04 (EE-04) frozen spec verification', () => {
       assert.equal(staleEntry.toState, 'SETTLEMENT_PENDING');
       assert.equal(staleEntry.reason, SETTLEMENT_STALE_REASON);
 
-      const staleEventRow = db
+      const staleEventRows = db
         .prepare(
           `SELECT event_type, contract_id, details_json
            FROM ee04_cycle_events
            WHERE event_type = 'SETTLEMENT_STALE' AND contract_id = ?`
         )
-        .get(mStale.ticker) as { event_type: string; contract_id: string; details_json: string };
-      assert.ok(staleEventRow);
-      assert.equal(staleEventRow.event_type, 'SETTLEMENT_STALE');
+        .all(mStale.ticker) as Array<{
+        event_type: string;
+        contract_id: string;
+        details_json: string;
+      }>;
+      assert.equal(staleEventRows.length, 1);
+      assert.equal(staleEventRows[0].event_type, 'SETTLEMENT_STALE');
+      const staleDetails = JSON.parse(staleEventRows[0].details_json) as {
+        anchorSource: string;
+        closeTimeUtc: string;
+        staleHoursAfterClose: number;
+        staleThresholdUtc: string;
+      };
+      assert.equal(staleDetails.anchorSource, 'close_time_utc');
+      assert.equal(staleDetails.closeTimeUtc, '2026-12-10T22:00:00.000Z');
+      assert.equal(staleDetails.staleHoursAfterClose, 168);
+      assert.equal(staleDetails.staleThresholdUtc, '2026-12-17T22:00:00.000Z');
+
+      // Re-sweeping after 7 days (close_time + 170h) is idempotent: no duplicate history or cycle event rows.
+      const historyCountBeforeRepeat = staleHistory.length;
+      await runEe04SettlementSweep(db, {
+        experimentId: FOURTH_EXPERIMENT_ID,
+        cycleId: 'cyc_stale_3',
+        asOf: '2026-12-18T00:00:00.000Z',
+        marketByTicker: {
+          [mStale.ticker]: { ...mStale, status: 'closed', result: '' },
+        },
+      });
+      assert.equal(getContractLifecycleState(db, mStale.ticker), 'SETTLEMENT_PENDING');
+      assert.equal(getContractLifecycleHistory(db, mStale.ticker).length, historyCountBeforeRepeat);
+      const staleEventCountAfterRepeat = (
+        db
+          .prepare(
+            `SELECT COUNT(*) AS cnt
+             FROM ee04_cycle_events
+             WHERE event_type = 'SETTLEMENT_STALE' AND contract_id = ?`
+          )
+          .get(mStale.ticker) as { cnt: number }
+      ).cnt;
+      assert.equal(staleEventCountAfterRepeat, 1);
     } finally {
       db.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

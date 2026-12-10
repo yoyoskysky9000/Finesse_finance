@@ -52,7 +52,7 @@ import {
   type PointInTimeHistoricalResolution,
 } from '../historical/index';
 import {
-  DEFAULT_SETTLEMENT_STALE_GRACE_HOURS,
+  DEFAULT_SETTLEMENT_STALE_HOURS_AFTER_CLOSE,
   auditContractInLifecycle,
   conditionalTransitionActiveToSettlementPending,
   flagContractSettlementStale,
@@ -319,11 +319,10 @@ function getLatestMarketSnapshotMeta(
   readonly eventTicker: string;
   readonly closeTimeUtc: string | null;
   readonly expirationTimeUtc: string | null;
-  readonly expectedExpirationTimeUtc: string | null;
 } | null {
   const row = db
     .prepare(
-      `SELECT event_ticker, close_time_utc, expiration_time_utc, raw_payload_json
+      `SELECT event_ticker, close_time_utc, expiration_time_utc
        FROM market_snapshots
        WHERE market_ticker = ?
        ORDER BY captured_at DESC, rowid DESC
@@ -334,32 +333,14 @@ function getLatestMarketSnapshotMeta(
         event_ticker: string;
         close_time_utc: string | null;
         expiration_time_utc: string | null;
-        raw_payload_json: string | null;
       }
     | undefined;
   if (!row) return null;
-
-  let expectedExpirationTimeUtc: string | null = null;
-  if (typeof row.raw_payload_json === 'string' && row.raw_payload_json.length > 0) {
-    try {
-      const parsed = JSON.parse(row.raw_payload_json) as {
-        market?: Record<string, unknown> | null;
-      };
-      const rawExpected =
-        parsed?.market?.expected_expiration_time ?? parsed?.market?.expected_settlement_time;
-      if (typeof rawExpected === 'string' && Number.isFinite(Date.parse(rawExpected))) {
-        expectedExpirationTimeUtc = new Date(Date.parse(rawExpected)).toISOString();
-      }
-    } catch {
-      // Ignore malformed raw payload
-    }
-  }
 
   return {
     eventTicker: row.event_ticker,
     closeTimeUtc: row.close_time_utc,
     expirationTimeUtc: row.expiration_time_utc,
-    expectedExpirationTimeUtc,
   };
 }
 
@@ -720,9 +701,9 @@ function buildFixtureFetch(fixtures: Ee04CycleFixtures): typeof fetch {
  * - If a settlement row ALREADY exists and Kalshi later reports a different outcome:
  *   NEVER edits the immutable `settlements` row; appends a `SETTLEMENT_CORRECTED_DOWNSTREAM`
  *   record to `ee04_cycle_events`.
- * - If a contract remains in `SETTLEMENT_PENDING` beyond its expected settlement window
- *   (`expected_expiration_time` / `expiration_time_utc` / `close_time_utc` + settlement grace window,
- *   defaulting to `DEFAULT_SETTLEMENT_STALE_GRACE_HOURS = 48h`): flags `SETTLEMENT_STALE` in
+ * - Frozen design section 8.1: if a contract remains in `SETTLEMENT_PENDING` at or after
+ *   7 days (168 hours) past its `close_time` (`now >= close_time + 168 hours`, defaulting to
+ *   `DEFAULT_SETTLEMENT_STALE_HOURS_AFTER_CLOSE = 168`): flags `SETTLEMENT_STALE` in
  *   `contract_lifecycle_history` (flag only, NO state change) and logs `SETTLEMENT_STALE` in
  *   `ee04_cycle_events`.
  */
@@ -735,8 +716,8 @@ export async function runEe04SettlementSweep(
     readonly actor?: string;
     readonly clientOptions?: KalshiPublicClientOptions;
     readonly marketByTicker?: Readonly<Record<string, KalshiRawMarket>>;
-    /** Optional settlement grace window in hours (defaults to `DEFAULT_SETTLEMENT_STALE_GRACE_HOURS = 48`). */
-    readonly settlementGraceWindowHours?: number;
+    /** Optional hours after close_time before flagging SETTLEMENT_STALE (defaults to `DEFAULT_SETTLEMENT_STALE_HOURS_AFTER_CLOSE = 168`). */
+    readonly settlementStaleHoursAfterClose?: number;
   }
 ): Promise<Ee04SettlementSweepResult> {
   const actor = params.actor?.trim() || DEFAULT_EE04_ACTOR;
@@ -744,13 +725,13 @@ export async function runEe04SettlementSweep(
   if (!Number.isFinite(asOfMs)) {
     throw new Error(`Invalid asOf timestamp "${params.asOf}".`);
   }
-  const graceWindowHours =
-    typeof params.settlementGraceWindowHours === 'number' &&
-    Number.isFinite(params.settlementGraceWindowHours) &&
-    params.settlementGraceWindowHours >= 0
-      ? params.settlementGraceWindowHours
-      : DEFAULT_SETTLEMENT_STALE_GRACE_HOURS;
-  const graceWindowMs = graceWindowHours * 60 * 60 * 1000;
+  const staleHoursAfterClose =
+    typeof params.settlementStaleHoursAfterClose === 'number' &&
+    Number.isFinite(params.settlementStaleHoursAfterClose) &&
+    params.settlementStaleHoursAfterClose >= 0
+      ? params.settlementStaleHoursAfterClose
+      : DEFAULT_SETTLEMENT_STALE_HOURS_AFTER_CLOSE;
+  const staleAfterCloseMs = staleHoursAfterClose * 60 * 60 * 1000;
 
   const advancedToSettlementPending: string[] = [];
   const settledBinaryMarkets: string[] = [];
@@ -924,48 +905,22 @@ export async function runEe04SettlementSweep(
     }
   }
 
-  // 5c. Flag SETTLEMENT_STALE on any contract still SETTLEMENT_PENDING beyond its expected
-  //     settlement window (expected_expiration_time / expiration_time / close_time + grace window).
-  //     Flag only: contract remains in SETTLEMENT_PENDING (no state change).
+  // 5c. Frozen design section 8.1: flag SETTLEMENT_STALE on any contract still SETTLEMENT_PENDING
+  //     at or after 7 days (168 hours) past its close_time (now >= close_time + 168 hours).
+  //     Anchored strictly on close_time (NOT expected_expiration_time / expiration_time).
+  //     Flag only: contract remains in SETTLEMENT_PENDING (no state change), idempotent.
   const remainingPendingContracts = listContractsInLifecycleStates(db, ['SETTLEMENT_PENDING']);
   for (const contract of remainingPendingContracts) {
     const marketId = contract.marketId;
     const meta = getLatestMarketSnapshotMeta(db, marketId);
 
     const closeMs = meta?.closeTimeUtc ? Date.parse(meta.closeTimeUtc) : Number.NaN;
-    const expMs = meta?.expirationTimeUtc ? Date.parse(meta.expirationTimeUtc) : Number.NaN;
-    const expectedExpMs = meta?.expectedExpirationTimeUtc
-      ? Date.parse(meta.expectedExpirationTimeUtc)
-      : Number.NaN;
-
-    // Anchor: explicit expected_expiration_time/expected_settlement_time, else expiration_time_utc
-    // (when valid and >= close_time_utc or close_time_utc missing), else close_time_utc, else
-    // the timestamp the contract entered SETTLEMENT_PENDING.
-    let expectedAnchorMs = Number.NaN;
-    let anchorSource = 'transitioned_at';
-    if (Number.isFinite(expectedExpMs)) {
-      expectedAnchorMs = expectedExpMs;
-      anchorSource = 'expected_expiration_time';
-    } else if (Number.isFinite(expMs) && (!Number.isFinite(closeMs) || expMs >= closeMs)) {
-      expectedAnchorMs = expMs;
-      anchorSource = 'expiration_time_utc';
-    } else if (Number.isFinite(closeMs)) {
-      expectedAnchorMs = closeMs;
-      anchorSource = 'close_time_utc';
-    } else {
-      const enteredMs = Date.parse(contract.transitionedAt);
-      if (Number.isFinite(enteredMs)) {
-        expectedAnchorMs = enteredMs;
-        anchorSource = 'settlement_pending_entered_at';
-      }
-    }
-
-    if (!Number.isFinite(expectedAnchorMs)) {
+    if (!Number.isFinite(closeMs)) {
       continue;
     }
 
-    const expectedDeadlineMs = expectedAnchorMs + graceWindowMs;
-    if (asOfMs > expectedDeadlineMs) {
+    const staleThresholdMs = closeMs + staleAfterCloseMs;
+    if (asOfMs >= staleThresholdMs) {
       const flagResult = flagContractSettlementStale(db, {
         marketId,
         actor,
@@ -996,10 +951,10 @@ export async function runEe04SettlementSweep(
             details: {
               contractId: marketId,
               lifecycleState: 'SETTLEMENT_PENDING',
-              anchorSource,
-              expectedAnchorUtc: new Date(expectedAnchorMs).toISOString(),
-              graceWindowHours,
-              expectedDeadlineUtc: new Date(expectedDeadlineMs).toISOString(),
+              anchorSource: 'close_time_utc',
+              closeTimeUtc: new Date(closeMs).toISOString(),
+              staleHoursAfterClose,
+              staleThresholdUtc: new Date(staleThresholdMs).toISOString(),
               observedAt: params.asOf,
             },
             recordedAt: params.asOf,

@@ -59,16 +59,13 @@ export const RULES_REVISED_REASON = 'RULES_REVISED' as const;
 export const SETTLEMENT_STALE_REASON = 'SETTLEMENT_STALE' as const;
 
 /**
- * Default settlement grace window added after a contract's expected settlement / expiration / close time
- * before flagging a contract still in `SETTLEMENT_PENDING` as `SETTLEMENT_STALE` (flag only, no state change).
- *
- * Choice documentation: no pre-existing settlement grace window constant exists in the codebase;
- * 48 hours accommodates standard Kalshi post-close verification/dispute turnaround while catching
- * genuinely stalled markets within two daily cycles.
+ * Frozen design section 8.1: a contract still in `SETTLEMENT_PENDING` 7 days (168 hours)
+ * after its `close_time` (`now >= close_time + 168 hours`) is flagged `SETTLEMENT_STALE`
+ * (flag only, no lifecycle state change).
  */
-export const DEFAULT_SETTLEMENT_STALE_GRACE_HOURS = 48 as const;
-export const DEFAULT_SETTLEMENT_STALE_GRACE_MS =
-  DEFAULT_SETTLEMENT_STALE_GRACE_HOURS * 60 * 60 * 1000;
+export const DEFAULT_SETTLEMENT_STALE_HOURS_AFTER_CLOSE = 168 as const;
+export const DEFAULT_SETTLEMENT_STALE_MS_AFTER_CLOSE =
+  DEFAULT_SETTLEMENT_STALE_HOURS_AFTER_CLOSE * 60 * 60 * 1000;
 
 export class ContractLifecycleNotFoundError extends Error {
   public readonly code = 'EVENTEDGE_CONTRACT_LIFECYCLE_NOT_FOUND' as const;
@@ -478,7 +475,7 @@ export function isContractFlaggedSettlementStale(db: DatabaseSync, marketId: str
 
 /**
  * Appends a flag-only `SETTLEMENT_STALE` entry to `contract_lifecycle_history` for a contract
- * currently in `SETTLEMENT_PENDING` beyond its expected settlement window.
+ * still in `SETTLEMENT_PENDING` at or after 7 days (168 hours) past its `close_time` (frozen design section 8.1).
  *
  * - Flag only, NO state change: records `from_state = 'SETTLEMENT_PENDING'`, `to_state = 'SETTLEMENT_PENDING'`,
  *   `reason = 'SETTLEMENT_STALE'` so `getContractLifecycleState(db, marketId)` remains `'SETTLEMENT_PENDING'`.
